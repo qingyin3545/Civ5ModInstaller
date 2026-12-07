@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 
 from pathlib import Path, PurePosixPath
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Optional
 
 import tkinter as tk
 from tkinter import ttk, filedialog
@@ -55,6 +55,8 @@ MAX_NESTING_DEPTH = 8
 # AES-encrypted ZIP members store 99 in the compression-method field;
 # the real compression method lives in the 0x9901 extra field.
 ZIP_AES_COMPRESS_TYPE = 99
+
+CHUNK_SIZE = 1024 * 1024  # 1MB buffer for fast extraction
 
 
 # ============================================================
@@ -114,6 +116,10 @@ class Conflict:
     reason: str
 
 
+# Progress callback signature: progress_cb(current_bytes, total_bytes)
+ProgressCallback = Optional[Callable[[int, int], None]]
+
+
 # ============================================================
 # Archive utilities
 # ============================================================
@@ -171,9 +177,6 @@ def is_password_error(
         ):
             return encrypted
 
-        # 7z 使用 AES 而没有 MAC：密码错误时，解密出的数据通常会在
-        # LZMA 解码阶段表现为 LZMAError（例如 "Corrupt input data"），
-        # 而不是 py7zr 自己的异常类型。
         if isinstance(exc, lzma.LZMAError):
             return encrypted and password_supplied
 
@@ -206,10 +209,11 @@ def is_password_error(
 def extract_archive(
     archive: Path,
     destination: Path,
-    password_provider: Callable[[Path, str | None], str | None] | None = None
+    password_provider: Callable[[Path, str | None], str | None] | None = None,
+    progress_callback: ProgressCallback = None
 ):
     """
-    Extract ZIP / 7Z / RAR.
+    Extract ZIP / 7Z / RAR with optimized buffer stream and sub-progress reporting.
     """
 
     suffix = archive.suffix.lower()
@@ -227,24 +231,16 @@ def extract_archive(
         try:
 
             if suffix == ".zip":
-
+                # Check for AES and encryption
                 with zipfile.ZipFile(archive, "r") as zf:
-
                     items = zf.infolist()
-
-                    # AES-encrypted members cannot be read by the standard
-                    # library zipfile; pyzipper is used for those archives.
                     uses_aes = any(
                         item.compress_type == ZIP_AES_COMPRESS_TYPE
                         for item in items
                     )
-
                     encrypted = encrypted or any(
                         item.flag_bits & 0x1 for item in items
                     )
-
-                    for item in items:
-                        safe_member_path(destination, item.filename)
 
                     if uses_aes and pyzipper is None:
                         raise ModInstallError(
@@ -264,27 +260,37 @@ def extract_archive(
                         password_supplied = True
                         continue
 
-                    if uses_aes:
+                pwd_bytes = password.encode("utf-8") if password_supplied and password else None
+                zip_cls = pyzipper.AESZipFile if uses_aes else zipfile.ZipFile
 
-                        with pyzipper.AESZipFile(archive, "r") as azf:
+                with zip_cls(archive, "r") as azf:
+                    if pwd_bytes and hasattr(azf, "setpassword"):
+                        azf.setpassword(pwd_bytes)
 
-                            azf.extractall(
-                                destination,
-                                pwd=(
-                                    password.encode("utf-8")
-                                    if password_supplied else None
-                                )
-                            )
+                    members = azf.infolist()
+                    total_bytes = sum(m.file_size for m in members if not m.is_dir())
+                    extracted_bytes = 0
 
-                    else:
+                    if progress_callback:
+                        progress_callback(0, total_bytes if total_bytes > 0 else 1)
 
-                        zf.extractall(
-                            destination,
-                            pwd=(
-                                password.encode("utf-8")
-                                if password_supplied else None
-                            )
-                        )
+                    # Stream-optimized file extraction
+                    for member in members:
+                        target_path = safe_member_path(destination, member.filename)
+                        if member.is_dir():
+                            target_path.mkdir(parents=True, exist_ok=True)
+                            continue
+
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        with azf.open(member, pwd=pwd_bytes) as source, open(target_path, "wb") as target:
+                            while True:
+                                buffer = source.read(CHUNK_SIZE)
+                                if not buffer:
+                                    break
+                                target.write(buffer)
+                                extracted_bytes += len(buffer)
+                                if progress_callback and total_bytes > 0:
+                                    progress_callback(extracted_bytes, total_bytes)
 
             elif suffix == ".7z":
 
@@ -316,7 +322,13 @@ def extract_archive(
                     for name in zf.getnames():
                         safe_member_path(destination, name)
 
+                    if progress_callback:
+                        progress_callback(0, 100)
+
                     zf.extractall(path=destination)
+
+                    if progress_callback:
+                        progress_callback(100, 100)
 
             elif suffix == ".rar":
 
@@ -341,13 +353,30 @@ def extract_archive(
                         password_supplied = True
                         continue
 
-                    for item in rf.infolist():
-                        safe_member_path(destination, item.filename)
+                    members = rf.infolist()
+                    total_bytes = sum(m.file_size for m in members if not m.isdir())
+                    extracted_bytes = 0
 
-                    rf.extractall(
-                        path=destination,
-                        pwd=password if password_supplied else None
-                    )
+                    if progress_callback:
+                        progress_callback(0, total_bytes if total_bytes > 0 else 1)
+
+                    pwd_str = password if password_supplied else None
+                    for item in members:
+                        target_path = safe_member_path(destination, item.filename)
+                        if item.isdir():
+                            target_path.mkdir(parents=True, exist_ok=True)
+                            continue
+
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        with rf.open(item, pwd=pwd_str) as source, open(target_path, "wb") as target:
+                            while True:
+                                buffer = source.read(CHUNK_SIZE)
+                                if not buffer:
+                                    break
+                                target.write(buffer)
+                                extracted_bytes += len(buffer)
+                                if progress_callback and total_bytes > 0:
+                                    progress_callback(extracted_bytes, total_bytes)
 
             else:
                 raise ModInstallError(
@@ -524,7 +553,8 @@ def locate_mods(
     extracted_root: Path,
     work_root: Path,
     depth: int = 0,
-    password_provider: Callable[[Path, str | None], str | None] | None = None
+    password_provider: Callable[[Path, str | None], str | None] | None = None,
+    progress_callback: ProgressCallback = None
 ) -> list[tuple[Path, ModInfo]]:
     """
     Find independent mod roots. A mod root may not contain another
@@ -596,14 +626,16 @@ def locate_mods(
             extract_archive(
                 nested_archive,
                 nested_dir,
-                password_provider
+                password_provider,
+                progress_callback
             )
 
             nested_mods = locate_mods(
                 nested_dir,
                 work_root,
                 depth + 1,
-                password_provider
+                password_provider,
+                progress_callback
             )
 
             successes.extend(nested_mods)
@@ -635,7 +667,8 @@ def locate_mods(
 def prepare_archive(
     archive: Path,
     temp_root: Path,
-    password_provider: Callable[[Path, str | None], str | None] | None = None
+    password_provider: Callable[[Path, str | None], str | None] | None = None,
+    progress_callback: ProgressCallback = None
 ) -> list[PreparedMod]:
 
     archive_folder_name = archive.stem.strip()
@@ -650,13 +683,15 @@ def prepare_archive(
     extract_archive(
         archive,
         extracted_dir,
-        password_provider
+        password_provider,
+        progress_callback
     )
 
     located_mods = locate_mods(
         extracted_dir,
         temp_root,
-        password_provider=password_provider
+        password_provider=password_provider,
+        progress_callback=progress_callback
     )
 
     if len(located_mods) == 1:
@@ -1028,7 +1063,7 @@ class ArchivePasswordDialog(tk.Toplevel):
 
         self.password_entry = ttk.Entry(
             container,
-            show="*",
+            #show="*",
             width=48
         )
         self.password_entry.pack(fill="x", pady=(12, 0))
@@ -1836,6 +1871,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         failures = []
 
         batch_seen = set()
+        total_archives = len(archives)
 
         try:
 
@@ -1853,9 +1889,18 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
                     self.post(
                         "status",
-                        f"正在检查：{archive.name} "
-                        f"({index}/{len(archives)})"
+                        f"正在解压与检查：{archive.name} "
+                        f"({index}/{total_archives})"
                     )
+
+                    # Fine-grained progress callback inside the current file slot
+                    base_progress = index - 1
+                    def make_progress_cb(slot_index: int):
+                        def sub_cb(cur_bytes: int, tot_bytes: int):
+                            ratio = cur_bytes / tot_bytes if tot_bytes > 0 else 1.0
+                            val = slot_index + ratio
+                            self.post("progress", val)
+                        return sub_cb
 
                     try:
 
@@ -1869,7 +1914,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                         mods = prepare_archive(
                             archive,
                             item_temp,
-                            self.request_archive_password
+                            self.request_archive_password,
+                            progress_callback=make_progress_cb(base_progress)
                         )
 
                         # Avoid duplicate Mod ID + Version inside the current batch.
@@ -1929,7 +1975,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
                     self.post(
                         "progress",
-                        index
+                        float(index)
                     )
 
                 # Step 2: Nothing valid.
