@@ -521,6 +521,177 @@ def scan_existing_mods(
     return results
 
 
+def version_sort_key(version: str) -> tuple[int, ...] | None:
+
+    match = re.fullmatch(r"[vV]?(\d+(?:\.\d+)*)", version.strip())
+
+    if match is None:
+        return None
+
+    parts = [int(part) for part in match.group(1).split(".")]
+
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+
+    return tuple(parts)
+
+
+def find_mod_version_warnings(
+    output_dir: Path
+) -> list[tuple[str, str]]:
+
+    mods_by_dir: dict[Path, tuple[Path, ModInfo]] = {}
+
+    for mod_dir, info in scan_existing_mods(output_dir):
+
+        mods_by_dir.setdefault(
+            mod_dir.resolve(),
+            (mod_dir, info)
+        )
+
+    by_id: dict[str, list[tuple[Path, ModInfo]]] = {}
+    by_exact_version: dict[tuple[str, str], list[tuple[Path, ModInfo]]] = {}
+
+    for mod_dir, info in mods_by_dir.values():
+
+        mod_id = info.mod_id.casefold()
+        by_id.setdefault(mod_id, []).append((mod_dir, info))
+        by_exact_version.setdefault(
+            (mod_id, info.version),
+            []
+        ).append((mod_dir, info))
+
+    warnings: list[tuple[str, str]] = []
+
+    for mod_id in sorted(by_id):
+
+        entries = by_id[mod_id]
+        versions = {info.version for _, info in entries}
+
+        if len(versions) < 2:
+            continue
+
+        parsed = [
+            (mod_dir, info, version_sort_key(info.version))
+            for mod_dir, info in entries
+        ]
+        display_id = entries[0][1].mod_id
+
+        if any(version is None for _, _, version in parsed):
+
+            version_list = ", ".join(sorted(versions, key=str.casefold))
+            warnings.append((
+                "info",
+                f"Mod ID={display_id} 存在不同版本，但无法比较版本号：{version_list}。"
+            ))
+            continue
+
+        parsed_versions: list[tuple[Path, ModInfo, tuple[int, ...]]] = []
+
+        for mod_dir, info, version in parsed:
+            if version is not None:
+                parsed_versions.append((mod_dir, info, version))
+
+        comparable_versions = {
+            version for _, _, version in parsed_versions
+        }
+
+        if len(comparable_versions) == 1:
+
+            version_list = ", ".join(sorted(versions, key=str.casefold))
+            warnings.append((
+                "info",
+                f"Mod ID={display_id} 的版本写法不同但数值相同：{version_list}。"
+            ))
+            continue
+
+        highest = max(comparable_versions)
+        high_entries = [
+            (mod_dir, info)
+            for mod_dir, info, version in parsed_versions
+            if version == highest
+        ]
+
+        for mod_dir, info, version in parsed_versions:
+
+            if version < highest:
+
+                relative_dir = mod_dir.relative_to(output_dir).as_posix()
+                warnings.append((
+                    "low",
+                    f"低版本：{relative_dir}（Mod ID={info.mod_id}，"
+                    f"Version {info.version}），建议删除低版本。"
+                ))
+
+        high_version = ", ".join(
+            sorted({info.version for _, info in high_entries}, key=str.casefold)
+        )
+        high_dirs = ", ".join(
+            sorted(
+                (mod_dir.relative_to(output_dir).as_posix()
+                 for mod_dir, _ in high_entries),
+                key=str.casefold
+            )
+        )
+        warnings.append((
+            "high",
+            f"发现更高版本：Mod ID={display_id}，Version {high_version}（{high_dirs}）。"
+        ))
+
+    for (mod_id, version), entries in sorted(by_exact_version.items()):
+
+        if len(entries) < 2:
+            continue
+
+        folders = ", ".join(
+            sorted(
+                (mod_dir.relative_to(output_dir).as_posix()
+                 for mod_dir, _ in entries),
+                key=str.casefold
+            )
+        )
+        display_id = entries[0][1].mod_id
+        warnings.append((
+            "duplicate",
+            f"发现相同 ID 和版本的重复模组：Mod ID={display_id}，"
+            f"Version {version}（{folders}）。"
+        ))
+
+    return warnings
+
+
+def find_output_root_warnings(output_dir: Path) -> list[str]:
+
+    if not output_dir.exists():
+        return []
+
+    warnings = []
+
+    for item in sorted(output_dir.iterdir(), key=lambda path: path.name.casefold()):
+
+        if item.is_file():
+
+            warnings.append(
+                f"根目录存在散落文件：{item.name}。"
+            )
+
+        elif item.is_dir():
+
+            has_direct_modinfo = any(
+                child.is_file() and child.suffix.casefold() == ".modinfo"
+                for child in item.iterdir()
+            )
+
+            if not has_direct_modinfo:
+
+                warnings.append(
+                    f"文件夹 {item.name} 的下一层没有 .modinfo，"
+                    "可能导致游戏异常，请检查处理。"
+                )
+
+    return warnings
+
+
 def find_conflicts(
     prepared: list[PreparedMod],
     output_dir: Path
@@ -1024,7 +1195,10 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
                     self.finish(
                         message[1],
-                        message[2]
+                        message[2],
+                        message[3] if len(message) > 3 else [],
+                        message[4] if len(message) > 4 else [],
+                        Path(message[5]) if len(message) > 5 else None
                     )
 
         except queue.Empty:
@@ -1463,10 +1637,16 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     f"处理完成：成功安装 {installed} 个模组。"
                 )
 
+                version_warnings = find_mod_version_warnings(output)
+                root_warnings = find_output_root_warnings(output)
+
                 self.post(
                     "finish",
                     summary,
-                    failures
+                    failures,
+                    version_warnings,
+                    root_warnings,
+                    output
                 )
 
         except Exception as exc:
@@ -1481,7 +1661,24 @@ class Civ5ModInstaller(TkinterDnD.Tk):
     # Finish
     # --------------------------------------------------------
 
-    def show_completion_dialog(self, title: str, message: str):
+    def open_output_directory(self, output_dir: Path):
+
+        try:
+            os.startfile(str(output_dir))
+        except OSError as exc:
+            self.show_completion_dialog(
+                "打开输出目录失败",
+                f"无法打开输出目录：\n{exc}"
+            )
+
+    def show_completion_dialog(
+        self,
+        title: str,
+        message: str,
+        version_warnings: list[tuple[str, str]] | None = None,
+        root_warnings: list[str] | None = None,
+        output_dir: Path | None = None
+    ):
 
         dialog = tk.Toplevel(self)
         dialog.title(title)
@@ -1498,11 +1695,86 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             justify="left"
         ).pack(fill="x")
 
-        ttk.Button(
-            container,
-            text="\u786e\u5b9a",
-            command=dialog.destroy
-        ).pack(anchor="e", pady=(16, 0))
+        notices = list(version_warnings or [])
+
+        if root_warnings:
+            notices.append((
+                "layout_header",
+                "根目录检查：以下内容可能导致游戏异常："
+            ))
+            notices.extend(("layout", warning) for warning in root_warnings)
+
+        if notices:
+
+            notice_frame = ttk.Frame(container)
+            notice_frame.pack(fill="both", expand=True, pady=(12, 0))
+
+            notice_text = tk.Text(
+                notice_frame,
+                height=min(8, max(3, len(notices))),
+                width=58,
+                wrap="word",
+                borderwidth=0,
+                highlightthickness=0
+            )
+            scrollbar = ttk.Scrollbar(
+                notice_frame,
+                orient="vertical",
+                command=notice_text.yview
+            )
+            notice_text.configure(yscrollcommand=scrollbar.set)
+
+            notice_text.tag_configure("low", foreground="#B8860B")
+            notice_text.tag_configure("high", foreground="#1565C0")
+            notice_text.tag_configure("duplicate", foreground="#C00000")
+            notice_text.tag_configure("info", foreground="#555555")
+            notice_text.tag_configure(
+                "layout_header",
+                foreground="#333333",
+                font=("Microsoft YaHei UI", 9, "bold")
+            )
+            notice_text.tag_configure("layout", foreground="#333333")
+
+            for severity, notice in notices:
+                tag = severity if severity in {
+                    "low", "high", "duplicate", "info", "layout_header", "layout"
+                } else "info"
+                notice_text.insert("end", notice + "\n", tag)
+
+            notice_text.configure(state="disabled")
+            notice_text.pack(side="left", fill="both", expand=True)
+            scrollbar.pack(side="right", fill="y")
+
+        buttons = ttk.Frame(container)
+        buttons.pack(fill="x", pady=(16, 0))
+
+        if root_warnings:
+
+            directory = output_dir or Path(self.output_var.get())
+
+            def open_output():
+                dialog.destroy()
+                self.open_output_directory(directory)
+
+            ttk.Button(
+                buttons,
+                text="打开输出目录",
+                command=open_output
+            ).pack(side="left")
+
+            ttk.Button(
+                buttons,
+                text="忽略",
+                command=dialog.destroy
+            ).pack(side="right")
+
+        else:
+
+            ttk.Button(
+                buttons,
+                text="确定",
+                command=dialog.destroy
+            ).pack(side="right")
 
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         dialog.update_idletasks()
@@ -1519,7 +1791,10 @@ class Civ5ModInstaller(TkinterDnD.Tk):
     def finish(
         self,
         summary: str,
-        failures: list[str]
+        failures: list[str],
+        version_warnings: list[tuple[str, str]] | None = None,
+        root_warnings: list[str] | None = None,
+        output_dir: Path | None = None
     ):
 
         self.installing = False
@@ -1530,7 +1805,6 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         )
 
         self.status_var.set(summary)
-
         self.log_message(summary)
 
         if failures:
@@ -1540,7 +1814,6 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             )
 
             for item in failures:
-
                 self.log_message(item)
 
             self.show_completion_dialog(
@@ -1549,14 +1822,20 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     summary
                     + f"\n另有 {len(failures)} 个项目未能安装，"
                     "详情请查看日志。"
-                )
+                ),
+                version_warnings,
+                root_warnings,
+                output_dir
             )
 
         else:
 
             self.show_completion_dialog(
                 "处理完成",
-                summary
+                summary,
+                version_warnings,
+                root_warnings,
+                output_dir
             )
 
 
