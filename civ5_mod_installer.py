@@ -332,19 +332,14 @@ def inspect_archive_wrapper(
     return bool(archives), archives
 
 
-def locate_mod(
+def locate_mods(
     extracted_root: Path,
     work_root: Path,
     depth: int = 0
-) -> tuple[Path, ModInfo]:
+) -> list[tuple[Path, ModInfo]]:
     """
-    Find a .modinfo file.
-
-    If found, use its parent directory as the mod root.
-
-    If not found, recursively extract nested archives,
-    but only when the current directory satisfies the
-    archive-wrapper restriction.
+    Find independent mod roots. A mod root may not contain another
+    mod root, but sibling roots are returned together.
     """
 
     if depth > MAX_NESTING_DEPTH:
@@ -357,29 +352,35 @@ def locate_mod(
 
     if modinfos:
 
-        # Select the shallowest modinfo.
-        min_depth = len(
-            modinfos[0].relative_to(extracted_root).parts
+        modinfo_by_root = {}
+
+        for modinfo in modinfos:
+
+            mod_root = modinfo.parent.resolve()
+            modinfo_by_root.setdefault(mod_root, modinfo)
+
+        roots = sorted(
+            modinfo_by_root,
+            key=lambda path: (
+                len(path.relative_to(extracted_root.resolve()).parts),
+                str(path).casefold()
+            )
         )
 
-        candidates = [
-            p for p in modinfos
-            if len(p.relative_to(extracted_root).parts) == min_depth
+        for index, mod_root in enumerate(roots):
+
+            if any(
+                mod_root in other_root.parents
+                for other_root in roots[index + 1:]
+            ):
+                raise ModInstallError(
+                    "模组目录中嵌套了另一个模组目录，无法安装。"
+                )
+
+        return [
+            (mod_root, parse_modinfo(modinfo_by_root[mod_root]))
+            for mod_root in roots
         ]
-
-        # Multiple independent mod roots are ambiguous.
-        candidate_dirs = {p.parent.resolve() for p in candidates}
-
-        if len(candidate_dirs) > 1:
-            raise ModInstallError(
-                "一个压缩包中发现多个同层模组目录，无法确定安装目标。"
-            )
-
-        chosen = candidates[0]
-
-        info = parse_modinfo(chosen)
-
-        return chosen.parent, info
 
     # No modinfo: check nested archive wrapper.
     is_wrapper, archives = inspect_archive_wrapper(extracted_root)
@@ -408,13 +409,13 @@ def locate_mod(
                 nested_dir
             )
 
-            mod_dir, info = locate_mod(
+            nested_mods = locate_mods(
                 nested_dir,
                 work_root,
                 depth + 1
             )
 
-            successes.append((mod_dir, info))
+            successes.extend(nested_mods)
 
         except Exception as exc:
 
@@ -422,14 +423,8 @@ def locate_mod(
                 f"{nested_archive.name}: {exc}"
             )
 
-    if len(successes) == 1:
-        return successes[0]
-
-    if len(successes) > 1:
-
-        raise ModInstallError(
-            "一个压缩包中发现多个有效模组，无法确定安装目标。"
-        )
+    if successes:
+        return successes
 
     detail = "\n".join(errors[:5])
 
@@ -446,11 +441,11 @@ def locate_mod(
 def prepare_archive(
     archive: Path,
     temp_root: Path
-) -> PreparedMod:
+) -> list[PreparedMod]:
 
-    folder_name = archive.stem.strip()
+    archive_folder_name = archive.stem.strip()
 
-    if not folder_name:
+    if not archive_folder_name:
         raise ModInstallError(
             "无法确定目标文件夹名称。"
         )
@@ -462,17 +457,38 @@ def prepare_archive(
         extracted_dir
     )
 
-    mod_dir, info = locate_mod(
+    located_mods = locate_mods(
         extracted_dir,
         temp_root
     )
 
-    return PreparedMod(
-        archive=archive,
-        folder_name=folder_name,
-        source_dir=mod_dir,
-        info=info
-    )
+    if len(located_mods) == 1:
+        folder_names = [archive_folder_name]
+    else:
+        folder_names = [
+            mod_dir.name.strip()
+            for mod_dir, _ in located_mods
+        ]
+
+    if any(not name for name in folder_names):
+        raise ModInstallError(
+            "无法确定模组目标文件夹名称。"
+        )
+
+    if len({name.casefold() for name in folder_names}) != len(folder_names):
+        raise ModInstallError(
+            "多个模组目录名称相同，无法确定安装位置。"
+        )
+
+    return [
+        PreparedMod(
+            archive=archive,
+            folder_name=folder_name,
+            source_dir=mod_dir,
+            info=info
+        )
+        for (mod_dir, info), folder_name in zip(located_mods, folder_names)
+    ]
 
 
 # ============================================================
@@ -1249,49 +1265,44 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
                         item_temp.mkdir()
 
-                        mod = prepare_archive(
+                        mods = prepare_archive(
                             archive,
                             item_temp
                         )
 
-                        # Avoid duplicate Mod ID + Version
-                        # inside the current batch.
-                        batch_key = (
-                            mod.info.mod_id.casefold(),
-                            mod.info.version
-                        )
+                        # Avoid duplicate Mod ID + Version inside the current batch.
+                        for mod in mods:
 
-                        if batch_key in batch_seen:
+                            batch_key = (
+                                mod.info.mod_id.casefold(),
+                                mod.info.version
+                            )
+
+                            if batch_key in batch_seen:
+
+                                self.post(
+                                    "log",
+                                    (
+                                        f"[跳过重复项] {archive.name}："
+                                        f"Mod ID={mod.info.mod_id}, "
+                                        f"Version={mod.info.version}"
+                                    )
+                                )
+
+                                continue
+
+                            batch_seen.add(batch_key)
+                            prepared.append(mod)
 
                             self.post(
                                 "log",
                                 (
-                                    f"[跳过重复项] {archive.name}："
-                                    f"Mod ID={mod.info.mod_id}, "
-                                    f"Version={mod.info.version}"
+                                    f"[有效] {archive.name} -> "
+                                    f"{mod.folder_name} "
+                                    f"(ID={mod.info.mod_id}, "
+                                    f"Version={mod.info.version})"
                                 )
                             )
-
-                            self.post(
-                                "progress",
-                                index
-                            )
-
-                            continue
-
-                        batch_seen.add(batch_key)
-
-                        prepared.append(mod)
-
-                        self.post(
-                            "log",
-                            (
-                                f"[有效] {archive.name} -> "
-                                f"{mod.folder_name} "
-                                f"(ID={mod.info.mod_id}, "
-                                f"Version={mod.info.version})"
-                            )
-                        )
 
                     except Exception as exc:
 
