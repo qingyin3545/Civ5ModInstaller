@@ -12,6 +12,7 @@ Run:
     python civ5_mod_installer.py
 """
 
+import lzma
 import os
 import re
 import shutil
@@ -80,6 +81,10 @@ class ModInstallError(Exception):
     pass
 
 
+class ArchivePasswordCancelled(Exception):
+    pass
+
+
 @dataclass
 class ModInfo:
     mod_id: str
@@ -138,66 +143,209 @@ def safe_member_path(root: Path, member_name: str) -> Path:
     return target
 
 
-def extract_archive(archive: Path, destination: Path):
+def is_password_error(
+    exc: Exception,
+    encrypted: bool,
+    password_supplied: bool
+) -> bool:
+
+    if py7zr is not None:
+        if isinstance(exc, py7zr.PasswordRequired):
+            return True
+
+        if isinstance(
+            exc,
+            (
+                py7zr.exceptions.CrcError,
+                py7zr.exceptions.DecompressionError
+            )
+        ):
+            return encrypted
+
+        # 7z 使用 AES 而没有 MAC：密码错误时，解密出的数据通常会在
+        # LZMA 解码阶段表现为 LZMAError（例如 "Corrupt input data"），
+        # 而不是 py7zr 自己的异常类型。
+        if isinstance(exc, lzma.LZMAError):
+            return encrypted and password_supplied
+
+        if isinstance(exc, py7zr.Bad7zFile):
+            return encrypted and password_supplied
+
+        if isinstance(exc, TypeError):
+            return (
+                encrypted
+                and password_supplied
+                and "unknown field" in str(exc).casefold()
+            )
+
+    if rarfile is not None and isinstance(
+        exc,
+        (rarfile.PasswordRequired, rarfile.RarWrongPassword)
+    ):
+        return True
+
+    return (
+        encrypted
+        and isinstance(exc, RuntimeError)
+        and any(
+            phrase in str(exc).casefold()
+            for phrase in ("bad password", "wrong password", "password required")
+        )
+    )
+
+
+def extract_archive(
+    archive: Path,
+    destination: Path,
+    password_provider: Callable[[Path, str | None], str | None] | None = None
+):
     """
     Extract ZIP / 7Z / RAR.
     """
 
-    destination.mkdir(parents=True, exist_ok=True)
-
     suffix = archive.suffix.lower()
+    password = None
+    password_supplied = False
+    encrypted = False
 
-    try:
+    while True:
 
-        if suffix == ".zip":
+        if destination.exists():
+            shutil.rmtree(destination)
 
-            with zipfile.ZipFile(archive, "r") as zf:
+        destination.mkdir(parents=True, exist_ok=True)
 
-                for item in zf.infolist():
-                    safe_member_path(destination, item.filename)
+        try:
 
-                zf.extractall(destination)
+            if suffix == ".zip":
 
-        elif suffix == ".7z":
+                with zipfile.ZipFile(archive, "r") as zf:
 
-            if py7zr is None:
+                    items = zf.infolist()
+                    encrypted = encrypted or any(
+                        item.flag_bits & 0x1 for item in items
+                    )
+
+                    for item in items:
+                        safe_member_path(destination, item.filename)
+
+                    if encrypted and not password_supplied:
+                        if password_provider is None:
+                            raise ModInstallError(
+                                f"压缩包需要密码：{archive.name}"
+                            )
+
+                        password = password_provider(archive, None)
+                        if password is None:
+                            raise ArchivePasswordCancelled()
+                        password_supplied = True
+                        continue
+
+                    zf.extractall(
+                        destination,
+                        pwd=password.encode("utf-8") if password_supplied else None
+                    )
+
+            elif suffix == ".7z":
+
+                if py7zr is None:
+                    raise ModInstallError(
+                        "缺少 py7zr，请执行：pip install py7zr"
+                    )
+
+                with py7zr.SevenZipFile(
+                    archive,
+                    mode="r",
+                    password=password if password_supplied else None
+                ) as zf:
+
+                    encrypted = encrypted or zf.needs_password()
+
+                    if encrypted and not password_supplied:
+                        if password_provider is None:
+                            raise ModInstallError(
+                                f"压缩包需要密码：{archive.name}"
+                            )
+
+                        password = password_provider(archive, None)
+                        if password is None:
+                            raise ArchivePasswordCancelled()
+                        password_supplied = True
+                        continue
+
+                    for name in zf.getnames():
+                        safe_member_path(destination, name)
+
+                    zf.extractall(path=destination)
+
+            elif suffix == ".rar":
+
+                if rarfile is None:
+                    raise ModInstallError(
+                        "缺少 rarfile，请执行：pip install rarfile"
+                    )
+
+                with rarfile.RarFile(archive) as rf:
+
+                    encrypted = encrypted or rf.needs_password()
+
+                    if encrypted and not password_supplied:
+                        if password_provider is None:
+                            raise ModInstallError(
+                                f"压缩包需要密码：{archive.name}"
+                            )
+
+                        password = password_provider(archive, None)
+                        if password is None:
+                            raise ArchivePasswordCancelled()
+                        password_supplied = True
+                        continue
+
+                    for item in rf.infolist():
+                        safe_member_path(destination, item.filename)
+
+                    rf.extractall(
+                        path=destination,
+                        pwd=password if password_supplied else None
+                    )
+
+            else:
                 raise ModInstallError(
-                    "缺少 py7zr，请执行：pip install py7zr"
+                    f"不支持的压缩格式：{suffix}"
                 )
 
-            with py7zr.SevenZipFile(archive, mode="r") as zf:
+            return
 
-                for name in zf.getnames():
-                    safe_member_path(destination, name)
+        except ArchivePasswordCancelled:
+            raise
 
-                zf.extractall(path=destination)
+        except ModInstallError:
+            raise
 
-        elif suffix == ".rar":
+        except Exception as exc:
 
-            if rarfile is None:
-                raise ModInstallError(
-                    "缺少 rarfile，请执行：pip install rarfile"
+            if is_password_error(exc, encrypted, password_supplied):
+
+                if password_provider is None:
+                    raise ModInstallError(
+                        f"压缩包需要密码：{archive.name}"
+                    ) from exc
+
+                encrypted = True
+                password = password_provider(
+                    archive,
+                    "密码错误，请重新输入。" if password_supplied else None
                 )
 
-            with rarfile.RarFile(archive) as rf:
+                if password is None:
+                    raise ArchivePasswordCancelled()
 
-                for item in rf.infolist():
-                    safe_member_path(destination, item.filename)
+                password_supplied = True
+                continue
 
-                rf.extractall(path=destination)
-
-        else:
             raise ModInstallError(
-                f"不支持的压缩格式：{suffix}"
-            )
-
-    except ModInstallError:
-        raise
-
-    except Exception as exc:
-        raise ModInstallError(
-            f"解压失败：{archive.name}\n{exc}"
-        ) from exc
+                f"解压失败：{archive.name}\n{exc}"
+            ) from exc
 
 
 # ============================================================
@@ -335,7 +483,8 @@ def inspect_archive_wrapper(
 def locate_mods(
     extracted_root: Path,
     work_root: Path,
-    depth: int = 0
+    depth: int = 0,
+    password_provider: Callable[[Path, str | None], str | None] | None = None
 ) -> list[tuple[Path, ModInfo]]:
     """
     Find independent mod roots. A mod root may not contain another
@@ -406,16 +555,21 @@ def locate_mods(
 
             extract_archive(
                 nested_archive,
-                nested_dir
+                nested_dir,
+                password_provider
             )
 
             nested_mods = locate_mods(
                 nested_dir,
                 work_root,
-                depth + 1
+                depth + 1,
+                password_provider
             )
 
             successes.extend(nested_mods)
+
+        except ArchivePasswordCancelled:
+            raise
 
         except Exception as exc:
 
@@ -440,7 +594,8 @@ def locate_mods(
 
 def prepare_archive(
     archive: Path,
-    temp_root: Path
+    temp_root: Path,
+    password_provider: Callable[[Path, str | None], str | None] | None = None
 ) -> list[PreparedMod]:
 
     archive_folder_name = archive.stem.strip()
@@ -454,12 +609,14 @@ def prepare_archive(
 
     extract_archive(
         archive,
-        extracted_dir
+        extracted_dir,
+        password_provider
     )
 
     located_mods = locate_mods(
         extracted_dir,
-        temp_root
+        temp_root,
+        password_provider=password_provider
     )
 
     if len(located_mods) == 1:
@@ -793,6 +950,90 @@ def move_to_recycle_bin(path: Path):
 # ============================================================
 # Conflict dialog
 # ============================================================
+
+class ArchivePasswordDialog(tk.Toplevel):
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        archive_name: str,
+        error: str | None = None
+    ):
+
+        super().__init__(parent)
+
+        self.password: str | None = None
+        self.cancelled = True
+
+        self.title("需要压缩包密码")
+        self.resizable(False, False)
+        self.transient(parent)
+
+        container = ttk.Frame(self, padding=18)
+        container.pack(fill="both", expand=True)
+
+        ttk.Label(
+            container,
+            text=f"压缩包需要密码：\n{archive_name}",
+            justify="left",
+            wraplength=420
+        ).pack(fill="x")
+
+        if error:
+            ttk.Label(
+                container,
+                text=error,
+                foreground="#C00000"
+            ).pack(anchor="w", pady=(10, 0))
+
+        self.password_entry = ttk.Entry(
+            container,
+            show="*",
+            width=48
+        )
+        self.password_entry.pack(fill="x", pady=(12, 0))
+
+        buttons = ttk.Frame(container)
+        buttons.pack(fill="x", pady=(14, 0))
+
+        ttk.Button(
+            buttons,
+            text="取消",
+            command=self.on_cancel
+        ).pack(side="right")
+
+        ttk.Button(
+            buttons,
+            text="继续",
+            command=self.on_continue
+        ).pack(side="right", padx=(0, 8))
+
+        self.protocol("WM_DELETE_WINDOW", self.on_cancel)
+        self.bind("<Escape>", lambda _event: self.on_cancel())
+        self.bind("<Return>", lambda _event: self.on_continue())
+
+        self.update_idletasks()
+        x = parent.winfo_rootx() + (
+            parent.winfo_width() - self.winfo_width()
+        ) // 2
+        y = parent.winfo_rooty() + (
+            parent.winfo_height() - self.winfo_height()
+        ) // 2
+        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+        self.grab_set()
+        self.password_entry.focus_set()
+
+    def on_continue(self):
+
+        self.password = self.password_entry.get()
+        self.cancelled = False
+        self.destroy()
+
+    def on_cancel(self):
+
+        self.destroy()
+
 
 class ConflictDialog(tk.Toplevel):
 
@@ -1191,6 +1432,27 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         self.message_queue.put(message)
 
+    def request_archive_password(
+        self,
+        archive: Path,
+        error: str | None
+    ) -> str | None:
+
+        event = threading.Event()
+        result: dict[str, str | None] = {"password": None}
+
+        self.post(
+            "ask_password",
+            archive.name,
+            error,
+            event,
+            result
+        )
+
+        event.wait()
+
+        return result["password"]
+
     def process_queue(self):
 
         try:
@@ -1229,6 +1491,27 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     self.wait_window(dialog)
 
                     result["continue"] = dialog.result
+
+                    event.set()
+
+                elif action == "ask_password":
+
+                    archive_name = message[1]
+                    error = message[2]
+                    event = message[3]
+                    result = message[4]
+
+                    dialog = ArchivePasswordDialog(
+                        self,
+                        archive_name,
+                        error
+                    )
+
+                    self.wait_window(dialog)
+
+                    result["password"] = (
+                        None if dialog.cancelled else dialog.password
+                    )
 
                     event.set()
 
@@ -1545,7 +1828,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
                         mods = prepare_archive(
                             archive,
-                            item_temp
+                            item_temp,
+                            self.request_archive_password
                         )
 
                         # Avoid duplicate Mod ID + Version inside the current batch.
@@ -1581,6 +1865,16 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                                     f"Version={mod.info.version})"
                                 )
                             )
+
+                    except ArchivePasswordCancelled:
+
+                        self.post(
+                            "finish",
+                            "用户取消了安装。",
+                            failures
+                        )
+
+                        return
 
                     except Exception as exc:
 
