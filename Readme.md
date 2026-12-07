@@ -5,6 +5,7 @@
 ## Features:
 
 - 支持 ZIP、7Z、RAR 模组压缩包，可通过选择文件或拖拽方式添加。
+- 支持加密压缩包。
 - 支持批量安装，以及从单个压缩包中安装多个互不嵌套的模组。
 - 安装前检查 Mods 目录结构和重复模组；发现问题时暂停安装提示用户，处理后可重试。
 - 安装后检查同 ID 模组版本及重复项，并以颜色提示低版本、高版本和重复模组。
@@ -12,7 +13,7 @@
 
 ## Dependencies:
 
-pip install py7zr rarfile Send2Trash tkinterdnd2
+pip install py7zr rarfile pyzipper Send2Trash tkinterdnd2
 
 ## Command:
-python -m PyInstaller --onefile --windowed --name Civ5ModInstaller --collect-all py7zr --collect-all rarfile --collect-all send2trash --collect-all tkinterdnd2 civ5_mod_installer.py
+python -m PyInstaller --onefile --windowed --name Civ5ModInstaller --collect-all py7zr --collect-all rarfile --collect-all pyzipper --collect-all send2trash --collect-all tkinterdnd2 civ5_mod_installer.py

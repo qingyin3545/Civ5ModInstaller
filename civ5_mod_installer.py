@@ -6,7 +6,7 @@ Civ5 Mod Archive Installer
 Python 3.10+
 
 Dependencies:
-    pip install py7zr rarfile Send2Trash tkinterdnd2
+    pip install py7zr rarfile pyzipper Send2Trash tkinterdnd2
 
 Run:
     python civ5_mod_installer.py
@@ -52,6 +52,10 @@ TEXT_SUFFIXES = {".txt", ".md"}
 
 MAX_NESTING_DEPTH = 8
 
+# AES-encrypted ZIP members store 99 in the compression-method field;
+# the real compression method lives in the 0x9901 extra field.
+ZIP_AES_COMPRESS_TYPE = 99
+
 
 # ============================================================
 # Optional dependencies
@@ -61,6 +65,11 @@ try:
     import py7zr
 except ImportError:
     py7zr = None
+
+try:
+    import pyzipper
+except ImportError:
+    pyzipper = None
 
 try:
     import rarfile
@@ -222,12 +231,26 @@ def extract_archive(
                 with zipfile.ZipFile(archive, "r") as zf:
 
                     items = zf.infolist()
+
+                    # AES-encrypted members cannot be read by the standard
+                    # library zipfile; pyzipper is used for those archives.
+                    uses_aes = any(
+                        item.compress_type == ZIP_AES_COMPRESS_TYPE
+                        for item in items
+                    )
+
                     encrypted = encrypted or any(
                         item.flag_bits & 0x1 for item in items
                     )
 
                     for item in items:
                         safe_member_path(destination, item.filename)
+
+                    if uses_aes and pyzipper is None:
+                        raise ModInstallError(
+                            "该 ZIP 使用 AES 加密，请先安装 pyzipper：\n\n"
+                            "pip install pyzipper"
+                        )
 
                     if encrypted and not password_supplied:
                         if password_provider is None:
@@ -241,10 +264,27 @@ def extract_archive(
                         password_supplied = True
                         continue
 
-                    zf.extractall(
-                        destination,
-                        pwd=password.encode("utf-8") if password_supplied else None
-                    )
+                    if uses_aes:
+
+                        with pyzipper.AESZipFile(archive, "r") as azf:
+
+                            azf.extractall(
+                                destination,
+                                pwd=(
+                                    password.encode("utf-8")
+                                    if password_supplied else None
+                                )
+                            )
+
+                    else:
+
+                        zf.extractall(
+                            destination,
+                            pwd=(
+                                password.encode("utf-8")
+                                if password_supplied else None
+                            )
+                        )
 
             elif suffix == ".7z":
 
