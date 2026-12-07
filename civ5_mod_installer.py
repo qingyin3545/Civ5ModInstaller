@@ -537,7 +537,8 @@ def version_sort_key(version: str) -> tuple[int, ...] | None:
 
 
 def find_mod_version_warnings(
-    output_dir: Path
+    output_dir: Path,
+    include_version_comparison: bool = True
 ) -> list[tuple[str, str]]:
 
     mods_by_dir: dict[Path, tuple[Path, ModInfo]] = {}
@@ -562,6 +563,9 @@ def find_mod_version_warnings(
         ).append((mod_dir, info))
 
     warnings: list[tuple[str, str]] = []
+
+    if not include_version_comparison:
+        return find_duplicate_mod_warnings(by_exact_version, output_dir)
 
     for mod_id in sorted(by_id):
 
@@ -637,6 +641,18 @@ def find_mod_version_warnings(
             "high",
             f"发现更高版本：Mod ID={display_id}，Version {high_version}（{high_dirs}）。"
         ))
+
+    warnings.extend(find_duplicate_mod_warnings(by_exact_version, output_dir))
+
+    return warnings
+
+
+def find_duplicate_mod_warnings(
+    by_exact_version: dict[tuple[str, str], list[tuple[Path, ModInfo]]],
+    output_dir: Path
+) -> list[tuple[str, str]]:
+
+    warnings = []
 
     for (mod_id, version), entries in sorted(by_exact_version.items()):
 
@@ -1068,6 +1084,15 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             padx=(8, 0)
         )
 
+        ttk.Button(
+            output_frame,
+            text="检测",
+            command=self.check_output_directory
+        ).pack(
+            side="left",
+            padx=(8, 0)
+        )
+
         # Progress.
         self.progress = ttk.Progressbar(
             main,
@@ -1302,6 +1327,42 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if directory:
 
             self.output_var.set(directory)
+
+    def check_output_directory(self):
+
+        output_path = self.output_var.get().strip()
+
+        if not output_path or not Path(output_path).is_dir():
+
+            self.show_completion_dialog(
+                "提示",
+                "请选择一个存在的输出目录后再检测。"
+            )
+
+            return
+
+        output_dir = Path(output_path)
+        duplicate_warnings = find_mod_version_warnings(
+            output_dir,
+            include_version_comparison=False
+        )
+        root_warnings = find_output_root_warnings(output_dir)
+
+        if duplicate_warnings or root_warnings:
+            message = "检测完成，发现以下问题："
+        else:
+            message = (
+                "未发现相同 ID 和版本的重复模组，"
+                "也未发现可能导致游戏异常的目录内容。"
+            )
+
+        self.show_completion_dialog(
+            "输出目录检测",
+            message,
+            duplicate_warnings,
+            root_warnings,
+            output_dir
+        )
 
     # --------------------------------------------------------
     # Start
