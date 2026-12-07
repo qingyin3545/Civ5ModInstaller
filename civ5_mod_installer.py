@@ -1,0 +1,1541 @@
+
+# -*- coding: utf-8 -*-
+"""
+Civ5 Mod Archive Installer
+
+Python 3.10+
+
+Dependencies:
+    pip install py7zr rarfile Send2Trash
+
+Run:
+    python civ5_mod_installer.py
+"""
+
+import os
+import re
+import shutil
+import tempfile
+import threading
+import queue
+import zipfile
+import xml.etree.ElementTree as ET
+
+from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from typing import Optional
+
+import tkinter as tk
+from tkinter import ttk, filedialog
+
+
+# ============================================================
+# Configuration
+# ============================================================
+
+USER_HOME = Path.home()
+
+CIV5_DIR = (
+    USER_HOME
+    / "Documents"
+    / "My Games"
+    / "Sid Meier's Civilization 5"
+)
+
+DEFAULT_OUTPUT_DIR = CIV5_DIR / "Mods"
+
+ARCHIVE_SUFFIXES = {".zip", ".7z", ".rar"}
+
+TEXT_SUFFIXES = {".txt", ".md"}
+
+MAX_NESTING_DEPTH = 8
+
+
+# ============================================================
+# Optional dependencies
+# ============================================================
+
+try:
+    import py7zr
+except ImportError:
+    py7zr = None
+
+try:
+    import rarfile
+except ImportError:
+    rarfile = None
+
+try:
+    from send2trash import send2trash
+except ImportError:
+    send2trash = None
+
+
+# ============================================================
+# Data structures
+# ============================================================
+
+class ModInstallError(Exception):
+    pass
+
+
+@dataclass
+class ModInfo:
+    mod_id: str
+    version: str
+
+
+@dataclass
+class PreparedMod:
+    archive: Path
+    folder_name: str
+    source_dir: Path
+    info: ModInfo
+
+
+@dataclass
+class Conflict:
+    path: Path
+    reason: str
+
+
+# ============================================================
+# Archive utilities
+# ============================================================
+
+def is_archive(path: Path) -> bool:
+    return path.suffix.lower() in ARCHIVE_SUFFIXES
+
+
+def safe_member_path(root: Path, member_name: str) -> Path:
+    """
+    Prevent archive path traversal.
+    """
+
+    normalized = member_name.replace("\\", "/")
+    pure = PurePosixPath(normalized)
+
+    if pure.is_absolute():
+        raise ModInstallError(
+            f"压缩包包含绝对路径：{member_name}"
+        )
+
+    if any(part == ".." for part in pure.parts):
+        raise ModInstallError(
+            f"压缩包包含不安全路径：{member_name}"
+        )
+
+    target = (root / Path(*pure.parts)).resolve()
+
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        raise ModInstallError(
+            f"压缩包包含越界路径：{member_name}"
+        )
+
+    return target
+
+
+def extract_archive(archive: Path, destination: Path):
+    """
+    Extract ZIP / 7Z / RAR.
+    """
+
+    destination.mkdir(parents=True, exist_ok=True)
+
+    suffix = archive.suffix.lower()
+
+    try:
+
+        if suffix == ".zip":
+
+            with zipfile.ZipFile(archive, "r") as zf:
+
+                for item in zf.infolist():
+                    safe_member_path(destination, item.filename)
+
+                zf.extractall(destination)
+
+        elif suffix == ".7z":
+
+            if py7zr is None:
+                raise ModInstallError(
+                    "缺少 py7zr，请执行：pip install py7zr"
+                )
+
+            with py7zr.SevenZipFile(archive, mode="r") as zf:
+
+                for name in zf.getnames():
+                    safe_member_path(destination, name)
+
+                zf.extractall(path=destination)
+
+        elif suffix == ".rar":
+
+            if rarfile is None:
+                raise ModInstallError(
+                    "缺少 rarfile，请执行：pip install rarfile"
+                )
+
+            with rarfile.RarFile(archive) as rf:
+
+                for item in rf.infolist():
+                    safe_member_path(destination, item.filename)
+
+                rf.extractall(path=destination)
+
+        else:
+            raise ModInstallError(
+                f"不支持的压缩格式：{suffix}"
+            )
+
+    except ModInstallError:
+        raise
+
+    except Exception as exc:
+        raise ModInstallError(
+            f"解压失败：{archive.name}\n{exc}"
+        ) from exc
+
+
+# ============================================================
+# Modinfo utilities
+# ============================================================
+
+def parse_modinfo(path: Path) -> ModInfo:
+    """
+    Parse:
+    <Mod id="..." version="...">
+    """
+
+    try:
+        root = ET.parse(path).getroot()
+
+    except Exception as exc:
+        raise ModInstallError(
+            f"无法解析 modinfo：{path.name}\n{exc}"
+        )
+
+    mod_element = None
+
+    if root.tag.split("}")[-1].lower() == "mod":
+        mod_element = root
+
+    else:
+
+        for element in root.iter():
+
+            if element.tag.split("}")[-1].lower() == "mod":
+                mod_element = element
+                break
+
+    if mod_element is None:
+        raise ModInstallError(
+            f"{path.name} 中没有 Mod 节点"
+        )
+
+    mod_id = mod_element.attrib.get("id", "").strip()
+
+    version = mod_element.attrib.get("version", "").strip()
+
+    if not mod_id or not version:
+        raise ModInstallError(
+            f"{path.name} 缺少 Mod ID 或 Version"
+        )
+
+    return ModInfo(
+        mod_id=mod_id,
+        version=version
+    )
+
+
+def find_modinfos(root: Path) -> list[Path]:
+
+    return sorted(
+        (
+            p for p in root.rglob("*")
+            if p.is_file() and p.suffix.lower() == ".modinfo"
+        ),
+        key=lambda p: (
+            len(p.relative_to(root).parts),
+            str(p).lower()
+        )
+    )
+
+
+# ============================================================
+# Nested archive utilities
+# ============================================================
+
+def is_plain_text_file(path: Path) -> bool:
+    """
+    Check extensionless files to ensure they are text.
+    """
+
+    try:
+
+        data = path.read_bytes()[:8192]
+
+        if b"\x00" in data:
+            return False
+
+        data.decode("utf-8-sig")
+
+        return True
+
+    except (UnicodeDecodeError, OSError):
+        return False
+
+
+def is_allowed_text_file(path: Path) -> bool:
+
+    suffix = path.suffix.lower()
+
+    if suffix in TEXT_SUFFIXES:
+        return True
+
+    if suffix == "":
+        return is_plain_text_file(path)
+
+    return False
+
+
+def inspect_archive_wrapper(
+    root: Path
+) -> tuple[bool, list[Path]]:
+    """
+    A nested archive wrapper is accepted only when its files
+    consist entirely of archives and allowed text files.
+    """
+
+    archives = []
+
+    for item in root.rglob("*"):
+
+        if item.is_dir():
+            continue
+
+        if is_archive(item):
+
+            archives.append(item)
+
+        elif is_allowed_text_file(item):
+
+            continue
+
+        else:
+
+            return False, []
+
+    return bool(archives), archives
+
+
+def locate_mod(
+    extracted_root: Path,
+    work_root: Path,
+    depth: int = 0
+) -> tuple[Path, ModInfo]:
+    """
+    Find a .modinfo file.
+
+    If found, use its parent directory as the mod root.
+
+    If not found, recursively extract nested archives,
+    but only when the current directory satisfies the
+    archive-wrapper restriction.
+    """
+
+    if depth > MAX_NESTING_DEPTH:
+
+        raise ModInstallError(
+            f"嵌套压缩包超过最大层数：{MAX_NESTING_DEPTH}"
+        )
+
+    modinfos = find_modinfos(extracted_root)
+
+    if modinfos:
+
+        # Select the shallowest modinfo.
+        min_depth = len(
+            modinfos[0].relative_to(extracted_root).parts
+        )
+
+        candidates = [
+            p for p in modinfos
+            if len(p.relative_to(extracted_root).parts) == min_depth
+        ]
+
+        # Multiple independent mod roots are ambiguous.
+        candidate_dirs = {p.parent.resolve() for p in candidates}
+
+        if len(candidate_dirs) > 1:
+            raise ModInstallError(
+                "一个压缩包中发现多个同层模组目录，无法确定安装目标。"
+            )
+
+        chosen = candidates[0]
+
+        info = parse_modinfo(chosen)
+
+        return chosen.parent, info
+
+    # No modinfo: check nested archive wrapper.
+    is_wrapper, archives = inspect_archive_wrapper(extracted_root)
+
+    if not is_wrapper:
+
+        raise ModInstallError(
+            "解压结果中没有找到 .modinfo，"
+            "且目录不符合嵌套压缩包规则。"
+        )
+
+    successes = []
+    errors = []
+
+    for index, nested_archive in enumerate(archives):
+
+        nested_dir = (
+            work_root
+            / f"nested_{depth}_{index}"
+        )
+
+        try:
+
+            extract_archive(
+                nested_archive,
+                nested_dir
+            )
+
+            mod_dir, info = locate_mod(
+                nested_dir,
+                work_root,
+                depth + 1
+            )
+
+            successes.append((mod_dir, info))
+
+        except Exception as exc:
+
+            errors.append(
+                f"{nested_archive.name}: {exc}"
+            )
+
+    if len(successes) == 1:
+        return successes[0]
+
+    if len(successes) > 1:
+
+        raise ModInstallError(
+            "一个压缩包中发现多个有效模组，无法确定安装目标。"
+        )
+
+    detail = "\n".join(errors[:5])
+
+    raise ModInstallError(
+        "嵌套压缩包中也没有找到有效模组。"
+        + (f"\n{detail}" if detail else "")
+    )
+
+
+# ============================================================
+# Preparation
+# ============================================================
+
+def prepare_archive(
+    archive: Path,
+    temp_root: Path
+) -> PreparedMod:
+
+    folder_name = archive.stem.strip()
+
+    if not folder_name:
+        raise ModInstallError(
+            "无法确定目标文件夹名称。"
+        )
+
+    extracted_dir = temp_root / "outer"
+
+    extract_archive(
+        archive,
+        extracted_dir
+    )
+
+    mod_dir, info = locate_mod(
+        extracted_dir,
+        temp_root
+    )
+
+    return PreparedMod(
+        archive=archive,
+        folder_name=folder_name,
+        source_dir=mod_dir,
+        info=info
+    )
+
+
+# ============================================================
+# Existing mod detection
+# ============================================================
+
+def scan_existing_mods(
+    output_dir: Path
+) -> list[tuple[Path, ModInfo]]:
+
+    results = []
+
+    if not output_dir.exists():
+        return results
+
+    for modinfo in find_modinfos(output_dir):
+
+        try:
+
+            info = parse_modinfo(modinfo)
+
+            results.append(
+                (modinfo.parent, info)
+            )
+
+        except ModInstallError:
+
+            continue
+
+    return results
+
+
+def find_conflicts(
+    prepared: list[PreparedMod],
+    output_dir: Path
+) -> list[Conflict]:
+
+    conflicts = {}
+
+    existing = scan_existing_mods(output_dir)
+
+    # 1. Existing folder-name conflicts.
+    for mod in prepared:
+
+        target = output_dir / mod.folder_name
+
+        if target.exists():
+
+            key = str(target.resolve()).casefold()
+
+            conflicts[key] = Conflict(
+                target,
+                "目标文件夹名称已经存在"
+            )
+
+    # 2. Same Mod ID + Version conflicts.
+    for mod in prepared:
+
+        for existing_dir, existing_info in existing:
+
+            same_id = (
+                existing_info.mod_id.casefold()
+                == mod.info.mod_id.casefold()
+            )
+
+            same_version = (
+                existing_info.version == mod.info.version
+            )
+
+            if same_id and same_version:
+
+                key = str(existing_dir.resolve()).casefold()
+
+                conflicts[key] = Conflict(
+                    existing_dir,
+                    (
+                        "Mod ID 和 Version 均相同："
+                        f"{mod.info.mod_id} / "
+                        f"{mod.info.version}"
+                    )
+                )
+
+    return list(conflicts.values())
+
+
+def move_to_recycle_bin(path: Path):
+
+    if send2trash is None:
+
+        raise ModInstallError(
+            "缺少 Send2Trash，请执行：pip install Send2Trash"
+        )
+
+    if path.exists():
+
+        send2trash(str(path))
+
+
+# ============================================================
+# Conflict dialog
+# ============================================================
+
+class ConflictDialog(tk.Toplevel):
+
+    def __init__(
+        self,
+        parent: tk.Tk,
+        conflicts: list[Conflict]
+    ):
+
+        super().__init__(parent)
+
+        self.result = False
+
+        self.title("发现模组冲突")
+
+        self.geometry("600x400")
+
+        self.minsize(500, 300)
+
+        self.resizable(True, True)
+
+        self.transient(parent)
+
+        self.grab_set()
+
+        container = ttk.Frame(
+            self,
+            padding=16
+        )
+
+        container.pack(
+            fill="both",
+            expand=True
+        )
+
+        ttk.Label(
+            container,
+            text=(
+                "检测到以下模组冲突。\n\n"
+                "点击「继续」后，程序将自动把下面列出的"
+                "已有文件夹移动到 Windows 回收站，"
+                "然后继续安装。\n\n"
+                "程序不会覆盖已有文件夹。"
+            ),
+            justify="left",
+            wraplength=550
+        ).pack(
+            fill="x",
+            pady=(0, 12)
+        )
+
+        frame = ttk.Frame(container)
+
+        frame.pack(
+            fill="both",
+            expand=True
+        )
+
+        text = tk.Text(
+            frame,
+            wrap="word",
+            height=10
+        )
+
+        scrollbar = ttk.Scrollbar(
+            frame,
+            orient="vertical",
+            command=text.yview
+        )
+
+        text.configure(
+            yscrollcommand=scrollbar.set
+        )
+
+        text.pack(
+            side="left",
+            fill="both",
+            expand=True
+        )
+
+        scrollbar.pack(
+            side="right",
+            fill="y"
+        )
+
+        for conflict in conflicts:
+
+            text.insert(
+                "end",
+                f"{conflict.path}\n"
+                f"原因：{conflict.reason}\n\n"
+            )
+
+        text.configure(state="disabled")
+
+        # Only one action button.
+        tk.Button(
+            container,
+            text="继续",
+            command=self.on_continue,
+            font=("Microsoft YaHei UI", 10, "bold"),
+            bg="#0078D4",
+            fg="white",
+            activebackground="#0063B1",
+            activeforeground="white",
+            relief="flat",
+            cursor="hand2",
+            padx=32,
+            pady=8
+        ).pack(
+            pady=(12, 0)
+        )
+
+        self.protocol(
+            "WM_DELETE_WINDOW",
+            self.on_cancel
+        )
+
+        self.update_idletasks()
+
+        x = (
+            parent.winfo_rootx()
+            + (parent.winfo_width() - self.winfo_width()) // 2
+        )
+
+        y = (
+            parent.winfo_rooty()
+            + (parent.winfo_height() - self.winfo_height()) // 2
+        )
+
+        self.geometry(
+            f"+{max(0, x)}+{max(0, y)}"
+        )
+
+    def on_continue(self):
+
+        self.result = True
+
+        self.destroy()
+
+    def on_cancel(self):
+
+        self.result = False
+
+        self.destroy()
+
+
+# ============================================================
+# Main application
+# ============================================================
+
+class Civ5ModInstaller(tk.Tk):
+
+    def __init__(self):
+
+        super().__init__()
+
+        self.title("Civ5 模组包解压器")
+
+        self.geometry("760x580")
+
+        self.minsize(680, 520)
+
+        self.archive_paths = []
+
+        self.output_var = tk.StringVar(
+            value=str(DEFAULT_OUTPUT_DIR)
+        )
+
+        self.status_var = tk.StringVar(
+            value="请选择一个或多个模组压缩包。"
+        )
+
+        self.message_queue = queue.Queue()
+
+        self.installing = False
+
+        self.build_ui()
+
+        self.after(
+            100,
+            self.process_queue
+        )
+
+    # --------------------------------------------------------
+    # UI
+    # --------------------------------------------------------
+
+    def build_ui(self):
+
+        main = ttk.Frame(
+            self,
+            padding=14
+        )
+
+        main.pack(
+            fill="both",
+            expand=True
+        )
+
+        # Archive list.
+        ttk.Label(
+            main,
+            text="待处理压缩包",
+            font=("Microsoft YaHei UI", 10, "bold")
+        ).pack(anchor="w")
+
+        list_frame = ttk.Frame(main)
+
+        list_frame.pack(
+            fill="both",
+            expand=True,
+            pady=(6, 8)
+        )
+
+        self.archive_list = tk.Listbox(
+            list_frame,
+            selectmode="extended",
+            height=10,
+            font=("Microsoft YaHei UI", 9)
+        )
+
+        scrollbar = ttk.Scrollbar(
+            list_frame,
+            orient="vertical",
+            command=self.archive_list.yview
+        )
+
+        self.archive_list.configure(
+            yscrollcommand=scrollbar.set
+        )
+
+        self.archive_list.pack(
+            side="left",
+            fill="both",
+            expand=True
+        )
+
+        scrollbar.pack(
+            side="right",
+            fill="y"
+        )
+
+        # Archive buttons.
+        buttons = ttk.Frame(main)
+
+        buttons.pack(
+            fill="x",
+            pady=(0, 12)
+        )
+
+        ttk.Button(
+            buttons,
+            text="添加压缩包",
+            command=self.add_archives
+        ).pack(side="left")
+
+        ttk.Button(
+            buttons,
+            text="移除选中项",
+            command=self.remove_selected
+        ).pack(
+            side="left",
+            padx=8
+        )
+
+        ttk.Button(
+            buttons,
+            text="清空列表",
+            command=self.clear_archives
+        ).pack(side="left")
+
+        # Output directory.
+        ttk.Label(
+            main,
+            text="输出目录",
+            font=("Microsoft YaHei UI", 10, "bold")
+        ).pack(anchor="w")
+
+        output_frame = ttk.Frame(main)
+
+        output_frame.pack(
+            fill="x",
+            pady=(6, 12)
+        )
+
+        ttk.Entry(
+            output_frame,
+            textvariable=self.output_var
+        ).pack(
+            side="left",
+            fill="x",
+            expand=True
+        )
+
+        ttk.Button(
+            output_frame,
+            text="浏览...",
+            command=self.choose_output
+        ).pack(
+            side="left",
+            padx=(8, 0)
+        )
+
+        # Progress.
+        self.progress = ttk.Progressbar(
+            main,
+            mode="determinate"
+        )
+
+        self.progress.pack(
+            fill="x",
+            pady=(0, 8)
+        )
+
+        ttk.Label(
+            main,
+            textvariable=self.status_var
+        ).pack(anchor="w")
+
+        # Log area.
+        self.log = tk.Text(
+            main,
+            height=5,
+            wrap="word",
+            state="disabled",
+            font=("Microsoft YaHei UI", 9)
+        )
+
+        self.log.pack(
+            fill="both",
+            expand=True,
+            pady=(8, 12)
+        )
+
+        # Bottom action area.
+        bottom = ttk.Frame(main)
+
+        bottom.pack(
+            fill="x"
+        )
+
+        self.install_button = tk.Button(
+            bottom,
+            text="开始安装模组",
+            command=self.start_install,
+            font=("Microsoft YaHei UI", 11, "bold"),
+            bg="#0078D4",
+            fg="white",
+            activebackground="#0063B1",
+            activeforeground="white",
+            relief="flat",
+            cursor="hand2",
+            padx=32,
+            pady=10
+        )
+
+        self.install_button.pack(
+            side="right"
+        )
+
+    # --------------------------------------------------------
+    # UI helpers
+    # --------------------------------------------------------
+
+    def log_message(self, message: str):
+
+        self.log.configure(
+            state="normal"
+        )
+
+        self.log.insert(
+            "end",
+            message + "\n"
+        )
+
+        self.log.see("end")
+
+        self.log.configure(
+            state="disabled"
+        )
+
+    def post(self, *message):
+
+        self.message_queue.put(message)
+
+    def process_queue(self):
+
+        try:
+
+            while True:
+
+                message = self.message_queue.get_nowait()
+
+                action = message[0]
+
+                if action == "log":
+
+                    self.log_message(message[1])
+
+                elif action == "status":
+
+                    self.status_var.set(message[1])
+
+                elif action == "progress":
+
+                    self.progress.configure(
+                        value=message[1]
+                    )
+
+                elif action == "ask_conflicts":
+
+                    conflicts = message[1]
+                    event = message[2]
+                    result = message[3]
+
+                    dialog = ConflictDialog(
+                        self,
+                        conflicts
+                    )
+
+                    self.wait_window(dialog)
+
+                    result["continue"] = dialog.result
+
+                    event.set()
+
+                elif action == "finish":
+
+                    self.finish(
+                        message[1],
+                        message[2]
+                    )
+
+        except queue.Empty:
+
+            pass
+
+        self.after(
+            100,
+            self.process_queue
+        )
+
+    # --------------------------------------------------------
+    # Archive selection
+    # --------------------------------------------------------
+
+    def add_archives(self):
+
+        files = filedialog.askopenfilenames(
+            title="选择模组压缩包",
+            filetypes=[
+                (
+                    "支持的压缩包",
+                    "*.zip *.7z *.rar"
+                ),
+                ("ZIP 文件", "*.zip"),
+                ("7-Zip 文件", "*.7z"),
+                ("RAR 文件", "*.rar"),
+                ("所有文件", "*.*")
+            ]
+        )
+
+        known = {
+            str(p).casefold()
+            for p in self.archive_paths
+        }
+
+        for filename in files:
+
+            path = Path(filename)
+
+            if (
+                is_archive(path)
+                and str(path).casefold() not in known
+            ):
+
+                self.archive_paths.append(path)
+
+                self.archive_list.insert(
+                    "end",
+                    str(path)
+                )
+
+                known.add(
+                    str(path).casefold()
+                )
+
+    def remove_selected(self):
+
+        selected = list(
+            self.archive_list.curselection()
+        )
+
+        for index in reversed(selected):
+
+            self.archive_list.delete(index)
+
+            del self.archive_paths[index]
+
+    def clear_archives(self):
+
+        self.archive_paths.clear()
+
+        self.archive_list.delete(
+            0,
+            "end"
+        )
+
+    def choose_output(self):
+
+        directory = filedialog.askdirectory(
+            title="选择模组输出目录",
+            initialdir=self.output_var.get(),
+            mustexist=False
+        )
+
+        if directory:
+
+            self.output_var.set(directory)
+
+    # --------------------------------------------------------
+    # Start
+    # --------------------------------------------------------
+
+    def start_install(self):
+
+        if self.installing:
+            return
+
+        if not self.archive_paths:
+
+            self.show_completion_dialog(
+                "提示",
+                "请先添加至少一个压缩包。"
+            )
+
+            return
+
+        output = Path(
+            self.output_var.get().strip()
+        ).expanduser()
+
+        if not str(output):
+
+            self.show_completion_dialog(
+                "提示",
+                "请选择输出目录。"
+            )
+
+            return
+
+        if send2trash is None:
+
+            self.show_completion_dialog(
+                "缺少依赖",
+                "请先安装 Send2Trash：\n\n"
+                "pip install Send2Trash"
+            )
+
+            return
+
+        # Validate optional dependencies before starting.
+        selected_archives = list(self.archive_paths)
+
+        if any(p.suffix.lower() == ".7z" for p in selected_archives):
+            if py7zr is None:
+                self.show_completion_dialog(
+                    "缺少依赖",
+                    "检测到 7Z 文件，请先安装：\n\n"
+                    "pip install py7zr"
+                )
+                return
+
+        if any(p.suffix.lower() == ".rar" for p in selected_archives):
+            if rarfile is None:
+                self.show_completion_dialog(
+                    "缺少依赖",
+                    "检测到 RAR 文件，请先安装：\n\n"
+                    "pip install rarfile"
+                )
+                return
+
+        self.installing = True
+
+        self.install_button.configure(
+            state="disabled",
+            text="正在解压..."
+        )
+
+        self.progress.configure(
+            maximum=len(selected_archives),
+            value=0
+        )
+
+        self.status_var.set(
+            "正在检查压缩包..."
+        )
+
+        self.log_message(
+            "========== 开始处理 =========="
+        )
+
+        threading.Thread(
+            target=self.worker,
+            args=(
+                selected_archives,
+                output
+            ),
+            daemon=True
+        ).start()
+
+    # --------------------------------------------------------
+    # Background worker
+    # --------------------------------------------------------
+
+    def worker(
+        self,
+        archives: list[Path],
+        output: Path
+    ):
+
+        prepared = []
+
+        failures = []
+
+        batch_seen = set()
+
+        try:
+
+            with tempfile.TemporaryDirectory(
+                prefix="civ5_mod_installer_"
+            ) as temp:
+
+                temp_root = Path(temp)
+
+                # Step 1: Extract and validate all archives.
+                for index, archive in enumerate(
+                    archives,
+                    1
+                ):
+
+                    self.post(
+                        "status",
+                        f"正在检查：{archive.name} "
+                        f"({index}/{len(archives)})"
+                    )
+
+                    try:
+
+                        item_temp = (
+                            temp_root
+                            / f"item_{index}"
+                        )
+
+                        item_temp.mkdir()
+
+                        mod = prepare_archive(
+                            archive,
+                            item_temp
+                        )
+
+                        # Avoid duplicate Mod ID + Version
+                        # inside the current batch.
+                        batch_key = (
+                            mod.info.mod_id.casefold(),
+                            mod.info.version
+                        )
+
+                        if batch_key in batch_seen:
+
+                            self.post(
+                                "log",
+                                (
+                                    f"[跳过重复项] {archive.name}："
+                                    f"Mod ID={mod.info.mod_id}, "
+                                    f"Version={mod.info.version}"
+                                )
+                            )
+
+                            self.post(
+                                "progress",
+                                index
+                            )
+
+                            continue
+
+                        batch_seen.add(batch_key)
+
+                        prepared.append(mod)
+
+                        self.post(
+                            "log",
+                            (
+                                f"[有效] {archive.name} -> "
+                                f"{mod.folder_name} "
+                                f"(ID={mod.info.mod_id}, "
+                                f"Version={mod.info.version})"
+                            )
+                        )
+
+                    except Exception as exc:
+
+                        failures.append(
+                            f"{archive.name}: {exc}"
+                        )
+
+                        self.post(
+                            "log",
+                            f"[跳过] {archive.name}: {exc}"
+                        )
+
+                    self.post(
+                        "progress",
+                        index
+                    )
+
+                # Step 2: Nothing valid.
+                if not prepared:
+
+                    self.post(
+                        "finish",
+                        "没有找到可以安装的有效模组。",
+                        failures
+                    )
+
+                    return
+
+                # Step 3: Prepare output directory.
+                output.mkdir(
+                    parents=True,
+                    exist_ok=True
+                )
+
+                # Step 4: Find conflicts.
+                conflicts = find_conflicts(
+                    prepared,
+                    output
+                )
+
+                if conflicts:
+
+                    event = threading.Event()
+
+                    decision = {
+                        "continue": False
+                    }
+
+                    self.post(
+                        "ask_conflicts",
+                        conflicts,
+                        event,
+                        decision
+                    )
+
+                    # Wait for user interaction.
+                    event.wait()
+
+                    if not decision["continue"]:
+
+                        self.post(
+                            "finish",
+                            "用户取消了安装。",
+                            failures
+                        )
+
+                        return
+
+                    # Step 5: Move conflicting folders to recycle bin.
+                    for conflict in conflicts:
+
+                        try:
+
+                            if conflict.path.exists():
+
+                                move_to_recycle_bin(
+                                    conflict.path
+                                )
+
+                                self.post(
+                                    "log",
+                                    (
+                                        "[已移入回收站] "
+                                        f"{conflict.path}"
+                                    )
+                                )
+
+                        except Exception as exc:
+
+                            raise ModInstallError(
+                                "无法将冲突目录移入回收站："
+                                f"{conflict.path}\n{exc}"
+                            )
+
+                # Step 6: Install.
+                installed = 0
+
+                for mod in prepared:
+
+                    target = (
+                        output
+                        / mod.folder_name
+                    )
+
+                    # Never overwrite an existing directory.
+                    if target.exists():
+
+                        failures.append(
+                            f"{mod.archive.name}: "
+                            f"目标目录仍然存在，已跳过：{target}"
+                        )
+
+                        continue
+
+                    # Recheck same ID + Version immediately
+                    # before copying.
+                    current = scan_existing_mods(
+                        output
+                    )
+
+                    duplicate = any(
+                        info.mod_id.casefold()
+                        == mod.info.mod_id.casefold()
+                        and info.version == mod.info.version
+                        for _, info in current
+                    )
+
+                    if duplicate:
+
+                        failures.append(
+                            f"{mod.archive.name}: "
+                            "输出目录中仍存在相同 Mod ID / Version，已跳过。"
+                        )
+
+                        continue
+
+                    try:
+
+                        shutil.copytree(
+                            mod.source_dir,
+                            target
+                        )
+
+                        installed += 1
+
+                        self.post(
+                            "log",
+                            f"[已安装] {target}"
+                        )
+
+                    except Exception as exc:
+
+                        failures.append(
+                            f"{mod.archive.name}: 安装失败：{exc}"
+                        )
+
+                summary = (
+                    f"处理完成：成功安装 {installed} 个模组。"
+                )
+
+                self.post(
+                    "finish",
+                    summary,
+                    failures
+                )
+
+        except Exception as exc:
+
+            self.post(
+                "finish",
+                f"处理过程中发生错误：{exc}",
+                failures
+            )
+
+    # --------------------------------------------------------
+    # Finish
+    # --------------------------------------------------------
+
+    def show_completion_dialog(self, title: str, message: str):
+
+        dialog = tk.Toplevel(self)
+        dialog.title(title)
+        dialog.resizable(False, False)
+        dialog.transient(self)
+
+        container = ttk.Frame(dialog, padding=20)
+        container.pack(fill="both", expand=True)
+
+        ttk.Label(
+            container,
+            text=message,
+            wraplength=460,
+            justify="left"
+        ).pack(fill="x")
+
+        ttk.Button(
+            container,
+            text="\u786e\u5b9a",
+            command=dialog.destroy
+        ).pack(anchor="e", pady=(16, 0))
+
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.update_idletasks()
+
+        x = self.winfo_rootx() + (self.winfo_width() - dialog.winfo_width()) // 2
+        y = self.winfo_rooty() + (self.winfo_height() - dialog.winfo_height()) // 2
+        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+        dialog.lift()
+        dialog.grab_set()
+        dialog.focus_set()
+        self.wait_window(dialog)
+
+    def finish(
+        self,
+        summary: str,
+        failures: list[str]
+    ):
+
+        self.installing = False
+
+        self.install_button.configure(
+            state="normal",
+            text="开始安装模组"
+        )
+
+        self.status_var.set(summary)
+
+        self.log_message(summary)
+
+        if failures:
+
+            self.log_message(
+                "========== 未完成项目 =========="
+            )
+
+            for item in failures:
+
+                self.log_message(item)
+
+            self.show_completion_dialog(
+                "处理完成（有未完成项目）",
+                (
+                    summary
+                    + f"\n另有 {len(failures)} 个项目未能安装，"
+                    "详情请查看日志。"
+                )
+            )
+
+        else:
+
+            self.show_completion_dialog(
+                "处理完成",
+                summary
+            )
+
+
+# ============================================================
+# Entry point
+# ============================================================
+
+if __name__ == "__main__":
+
+    app = Civ5ModInstaller()
+
+    app.mainloop()
