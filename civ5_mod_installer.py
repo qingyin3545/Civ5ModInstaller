@@ -1709,7 +1709,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
                     try:
 
-                        shutil.copytree(
+                        shutil.move(
                             mod.source_dir,
                             target
                         )
