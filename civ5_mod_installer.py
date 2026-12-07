@@ -1231,7 +1231,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         super().__init__()
 
-        self.title("Civ5 模组包解压器 v2.1")
+        self.title("Civ5 模组包解压器 v2.2")
 
         self.geometry("760x580")
 
