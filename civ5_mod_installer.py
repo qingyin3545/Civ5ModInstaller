@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 
 from pathlib import Path, PurePosixPath
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable
 
 import tkinter as tk
 from tkinter import ttk, filedialog
@@ -538,7 +538,7 @@ def version_sort_key(version: str) -> tuple[int, ...] | None:
 
 def find_mod_version_warnings(
     output_dir: Path,
-    include_version_comparison: bool = True
+    current_versions: list[ModInfo] | None = None
 ) -> list[tuple[str, str]]:
 
     mods_by_dir: dict[Path, tuple[Path, ModInfo]] = {}
@@ -562,87 +562,69 @@ def find_mod_version_warnings(
             []
         ).append((mod_dir, info))
 
+    duplicate_warnings = find_duplicate_mod_warnings(
+        by_exact_version,
+        output_dir
+    )
+
+    if not current_versions:
+        return duplicate_warnings
+
+    current_by_id: dict[str, dict[str, ModInfo]] = {}
+
+    for info in current_versions:
+        current_by_id.setdefault(info.mod_id.casefold(), {})[info.version] = info
+
     warnings: list[tuple[str, str]] = []
 
-    if not include_version_comparison:
-        return find_duplicate_mod_warnings(by_exact_version, output_dir)
+    for mod_id, entries in sorted(by_id.items()):
 
-    for mod_id in sorted(by_id):
+        current_mods = current_by_id.get(mod_id)
 
-        entries = by_id[mod_id]
-        versions = {info.version for _, info in entries}
-
-        if len(versions) < 2:
+        if not current_mods:
             continue
 
-        parsed = [
-            (mod_dir, info, version_sort_key(info.version))
-            for mod_dir, info in entries
-        ]
-        display_id = entries[0][1].mod_id
+        for current in current_mods.values():
 
-        if any(version is None for _, _, version in parsed):
+            current_key = version_sort_key(current.version)
+            display_id = current.mod_id
 
-            version_list = ", ".join(sorted(versions, key=str.casefold))
-            warnings.append((
-                "info",
-                f"Mod ID={display_id} 存在不同版本，但无法比较版本号：{version_list}。"
-            ))
-            continue
-
-        parsed_versions: list[tuple[Path, ModInfo, tuple[int, ...]]] = []
-
-        for mod_dir, info, version in parsed:
-            if version is not None:
-                parsed_versions.append((mod_dir, info, version))
-
-        comparable_versions = {
-            version for _, _, version in parsed_versions
-        }
-
-        if len(comparable_versions) == 1:
-
-            version_list = ", ".join(sorted(versions, key=str.casefold))
-            warnings.append((
-                "info",
-                f"Mod ID={display_id} 的版本写法不同但数值相同：{version_list}。"
-            ))
-            continue
-
-        highest = max(comparable_versions)
-        high_entries = [
-            (mod_dir, info)
-            for mod_dir, info, version in parsed_versions
-            if version == highest
-        ]
-
-        for mod_dir, info, version in parsed_versions:
-
-            if version < highest:
-
-                relative_dir = mod_dir.relative_to(output_dir).as_posix()
+            if current_key is None:
                 warnings.append((
-                    "low",
-                    f"低版本：{relative_dir}（Mod ID={info.mod_id}，"
-                    f"Version {info.version}），建议删除低版本。"
+                    "info",
+                    f"当前版本无法比较：Mod ID={display_id}，"
+                    f"Version {current.version}。"
                 ))
+                continue
 
-        high_version = ", ".join(
-            sorted({info.version for _, info in high_entries}, key=str.casefold)
-        )
-        high_dirs = ", ".join(
-            sorted(
-                (mod_dir.relative_to(output_dir).as_posix()
-                 for mod_dir, _ in high_entries),
-                key=str.casefold
-            )
-        )
-        warnings.append((
-            "high",
-            f"发现更高版本：Mod ID={display_id}，Version {high_version}（{high_dirs}）。"
-        ))
+            for mod_dir, existing in entries:
 
-    warnings.extend(find_duplicate_mod_warnings(by_exact_version, output_dir))
+                if existing.version == current.version:
+                    continue
+
+                existing_key = version_sort_key(existing.version)
+                relative_dir = mod_dir.relative_to(output_dir).as_posix()
+
+                if existing_key is None:
+                    warnings.append((
+                        "info",
+                        f"无法比较版本：{relative_dir}（Mod ID={existing.mod_id}，"
+                        f"Version {existing.version}）。"
+                    ))
+                elif existing_key < current_key:
+                    warnings.append((
+                        "low",
+                        f"低版本：{relative_dir}（Mod ID={existing.mod_id}，"
+                        f"Version {existing.version}），建议删除低版本。"
+                    ))
+                elif existing_key > current_key:
+                    warnings.append((
+                        "high",
+                        f"发现更高版本：{relative_dir}（Mod ID={existing.mod_id}，"
+                        f"Version {existing.version}）。"
+                    ))
+
+    warnings.extend(duplicate_warnings)
 
     return warnings
 
@@ -706,6 +688,19 @@ def find_output_root_warnings(output_dir: Path) -> list[str]:
                 )
 
     return warnings
+
+
+def collect_output_directory_warnings(
+    output_dir: Path
+) -> tuple[list[tuple[str, str]], list[str]]:
+
+    return (
+        find_mod_version_warnings(
+            output_dir,
+            current_versions=None
+        ),
+        find_output_root_warnings(output_dir)
+    )
 
 
 def find_conflicts(
@@ -1342,11 +1337,9 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             return
 
         output_dir = Path(output_path)
-        duplicate_warnings = find_mod_version_warnings(
-            output_dir,
-            include_version_comparison=False
+        duplicate_warnings, root_warnings = collect_output_directory_warnings(
+            output_dir
         )
-        root_warnings = find_output_root_warnings(output_dir)
 
         if duplicate_warnings or root_warnings:
             message = "检测完成，发现以下问题："
@@ -1382,11 +1375,9 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
             return
 
-        output = Path(
-            self.output_var.get().strip()
-        ).expanduser()
+        output_path = self.output_var.get().strip()
 
-        if not str(output):
+        if not output_path:
 
             self.show_completion_dialog(
                 "提示",
@@ -1394,6 +1385,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             )
 
             return
+
+        output = Path(output_path).expanduser()
 
         if send2trash is None:
 
@@ -1425,6 +1418,35 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     "pip install rarfile"
                 )
                 return
+
+        if output.exists() and not output.is_dir():
+
+            self.show_completion_dialog(
+                "提示",
+                "输出路径已存在，但不是文件夹。"
+            )
+
+            return
+
+        duplicate_warnings, root_warnings = collect_output_directory_warnings(
+            output
+        )
+
+        if duplicate_warnings or root_warnings:
+
+            self.show_completion_dialog(
+                "安装前检查",
+                (
+                    "输出目录存在问题。请先处理后点击“重试”；"
+                    "只有检查通过后才会继续安装。"
+                ),
+                duplicate_warnings,
+                root_warnings,
+                output,
+                retry_callback=self.start_install
+            )
+
+            return
 
         self.installing = True
 
@@ -1578,6 +1600,16 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     output
                 )
 
+                if any(
+                    conflict.path.resolve() == output.resolve()
+                    for conflict in conflicts
+                ):
+
+                    raise ModInstallError(
+                        "模组冲突位于输出目录根目录，"
+                        "已阻止移动整个输出目录。"
+                    )
+
                 if conflicts:
 
                     event = threading.Event()
@@ -1634,6 +1666,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
                 # Step 6: Install.
                 installed = 0
+                installed_versions: list[ModInfo] = []
 
                 for mod in prepared:
 
@@ -1682,6 +1715,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                         )
 
                         installed += 1
+                        installed_versions.append(mod.info)
 
                         self.post(
                             "log",
@@ -1698,7 +1732,10 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     f"处理完成：成功安装 {installed} 个模组。"
                 )
 
-                version_warnings = find_mod_version_warnings(output)
+                version_warnings = find_mod_version_warnings(
+                    output,
+                    current_versions=installed_versions
+                )
                 root_warnings = find_output_root_warnings(output)
 
                 self.post(
@@ -1738,7 +1775,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         message: str,
         version_warnings: list[tuple[str, str]] | None = None,
         root_warnings: list[str] | None = None,
-        output_dir: Path | None = None
+        output_dir: Path | None = None,
+        retry_callback: Callable[[], None] | None = None
     ):
 
         dialog = tk.Toplevel(self)
@@ -1809,7 +1847,19 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         buttons = ttk.Frame(container)
         buttons.pack(fill="x", pady=(16, 0))
 
-        if root_warnings:
+        if retry_callback is not None:
+
+            def retry():
+                dialog.destroy()
+                self.after_idle(retry_callback)
+
+            ttk.Button(
+                buttons,
+                text="重试",
+                command=retry
+            ).pack(side="right")
+
+        elif root_warnings:
 
             directory = output_dir or Path(self.output_var.get())
 
