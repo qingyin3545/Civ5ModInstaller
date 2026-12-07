@@ -703,6 +703,27 @@ def collect_output_directory_warnings(
     )
 
 
+def remove_sibling_cache(output_dir: Path) -> tuple[str, str | None]:
+
+    cache_dir = output_dir.parent / "cache"
+    manual_reminder = (
+        "请手动删除Mods同级的cache文件夹(如果存在)，保证模组正常加载"
+    )
+
+    if not cache_dir.is_dir() and not cache_dir.is_symlink():
+        return manual_reminder, None
+
+    try:
+        if cache_dir.is_symlink():
+            cache_dir.unlink()
+        else:
+            shutil.rmtree(cache_dir)
+    except OSError as exc:
+        return manual_reminder, str(exc)
+
+    return f"已经自动删除{cache_dir}", None
+
+
 def find_conflicts(
     prepared: list[PreparedMod],
     output_dir: Path
@@ -929,7 +950,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         super().__init__()
 
-        self.title("Civ5 模组包解压器 v2.0")
+        self.title("Civ5 模组包解压器 v2.1")
 
         self.geometry("760x580")
 
@@ -1731,6 +1752,19 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 summary = (
                     f"处理完成：成功安装 {installed} 个模组。"
                 )
+
+                if installed:
+                    cache_message, cache_error = remove_sibling_cache(output)
+                    summary += f"\n{cache_message}"
+
+                    if cache_error:
+                        self.post(
+                            "log",
+                            (
+                                "[缓存文件夹删除失败] "
+                                f"{output.parent / 'cache'}：{cache_error}"
+                            )
+                        )
 
                 version_warnings = find_mod_version_warnings(
                     output,
