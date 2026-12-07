@@ -6,7 +6,7 @@ Civ5 Mod Archive Installer
 Python 3.10+
 
 Dependencies:
-    pip install py7zr rarfile Send2Trash
+    pip install py7zr rarfile Send2Trash tkinterdnd2
 
 Run:
     python civ5_mod_installer.py
@@ -27,6 +27,7 @@ from typing import Optional
 
 import tkinter as tk
 from tkinter import ttk, filedialog
+from tkinterdnd2 import DND_FILES, TkinterDnD
 
 
 # ============================================================
@@ -724,7 +725,7 @@ class ConflictDialog(tk.Toplevel):
 # Main application
 # ============================================================
 
-class Civ5ModInstaller(tk.Tk):
+class Civ5ModInstaller(TkinterDnD.Tk):
 
     def __init__(self):
 
@@ -776,7 +777,7 @@ class Civ5ModInstaller(tk.Tk):
         # Archive list.
         ttk.Label(
             main,
-            text="待处理压缩包",
+            text="待处理压缩包（可拖拽压缩包到此列表）",
             font=("Microsoft YaHei UI", 10, "bold")
         ).pack(anchor="w")
 
@@ -804,6 +805,9 @@ class Civ5ModInstaller(tk.Tk):
         self.archive_list.configure(
             yscrollcommand=scrollbar.set
         )
+
+        self.archive_list.drop_target_register(DND_FILES)
+        self.archive_list.dnd_bind("<<Drop>>", self.on_archive_drop)
 
         self.archive_list.pack(
             side="left",
@@ -1036,30 +1040,45 @@ class Civ5ModInstaller(tk.Tk):
             ]
         )
 
-        known = {
-            str(p).casefold()
-            for p in self.archive_paths
-        }
+        self.add_archive_paths(files)
 
-        for filename in files:
+    def on_archive_drop(self, event):
+
+        filenames = self.tk.splitlist(event.data)
+        self.add_archive_paths(filenames)
+
+        return event.action
+
+    def add_archive_paths(self, filenames):
+
+        known = {
+            str(path).casefold()
+            for path in self.archive_paths
+        }
+        added = 0
+
+        for filename in filenames:
 
             path = Path(filename)
+            key = str(path).casefold()
 
-            if (
-                is_archive(path)
-                and str(path).casefold() not in known
-            ):
+            if path.is_file() and is_archive(path) and key not in known:
 
                 self.archive_paths.append(path)
+                self.archive_list.insert("end", str(path))
+                known.add(key)
+                added += 1
 
-                self.archive_list.insert(
-                    "end",
-                    str(path)
-                )
-
-                known.add(
-                    str(path).casefold()
-                )
+        if added:
+            self.status_var.set(
+                f"已添加 {added} 个压缩包。"
+            )
+        elif filenames:
+            self.status_var.set(
+                "没有新增压缩包"
+                "（支持 ZIP、7Z、RAR；"
+                "已添加项会自动忽略）。"
+            )
 
     def remove_selected(self):
 
