@@ -32,7 +32,7 @@ ENABLE_BACKGROUND_IMAGE = True
 
 BACKGROUND_IMAGE = (
     Path(__file__).resolve().parent
-    / "backImg"
+    / "srcImg"
     / "SP_Atlas_2.png"
 )
 
