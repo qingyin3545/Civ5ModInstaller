@@ -164,13 +164,59 @@ def is_password_error(
     )
 
 
+def _build_7z_callback_class():
+    """Create a py7zr extraction callback class when py7zr is available."""
+    if py7zr is None:
+        return None
+
+    try:
+        from py7zr.callbacks import ExtractCallback as _ExtractCallback
+    except ImportError:
+        return None
+
+    class ByteProgressCallback(_ExtractCallback):
+
+        def __init__(self, callback, total_bytes):
+            self._callback = callback
+            self._total = total_bytes
+            self._done = 0
+
+        def report_start_preparation(self):
+            pass
+
+        def report_start(self, processing_file_path, processing_bytes):
+            pass
+
+        def report_update(self, decompressed_bytes):
+            self._done += int(decompressed_bytes)
+            self._callback(self._done, self._total)
+
+        def report_end(self, processing_file_path, wrote_bytes):
+            pass
+
+        def report_warning(self, message):
+            pass
+
+        def report_postprocess(self):
+            pass
+
+    return ByteProgressCallback
+
+
+_ByteProgressCallback = _build_7z_callback_class()
+
+
 def extract_archive(
     archive: Path,
     destination: Path,
-    password_provider: Callable[[Path, str | None], str | None] | None = None
+    password_provider: Callable[[Path, str | None], str | None] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None
 ):
     """
     Extract ZIP / 7Z / RAR.
+
+    progress_callback(done_bytes, total_bytes) reports bytes actually
+    written, so callers can show real byte-based progress.
     """
 
     suffix = archive.suffix.lower()
@@ -178,7 +224,18 @@ def extract_archive(
     password_supplied = False
     encrypted = False
 
+    def is_directory_member(item) -> bool:
+        name = (
+            getattr(item, "filename", None)
+            or getattr(item, "name", None)
+            or ""
+        )
+        check = getattr(item, "is_dir", None) or getattr(item, "isdir", None)
+        return name.endswith("/") or bool(check and check())
+
     while True:
+
+        done_bytes = 0
 
         if destination.exists():
             shutil.rmtree(destination)
@@ -225,27 +282,50 @@ def extract_archive(
                         password_supplied = True
                         continue
 
+                    pwd = (
+                        password.encode("utf-8")
+                        if password_supplied else None
+                    )
+
                     if uses_aes:
-
-                        with pyzipper.AESZipFile(archive, "r") as azf:
-
-                            azf.extractall(
-                                destination,
-                                pwd=(
-                                    password.encode("utf-8")
-                                    if password_supplied else None
-                                )
-                            )
-
+                        source = pyzipper.AESZipFile(archive, "r")
+                        source_items = source.infolist()
                     else:
+                        source = zf
+                        source_items = items
 
-                        zf.extractall(
-                            destination,
-                            pwd=(
-                                password.encode("utf-8")
-                                if password_supplied else None
-                            )
-                        )
+                    total_bytes = sum(
+                        item.file_size
+                        for item in source_items
+                        if not is_directory_member(item)
+                    )
+
+                    try:
+                        for item in source_items:
+
+                            if is_directory_member(item):
+                                continue
+
+                            target = destination / item.filename
+                            target.parent.mkdir(parents=True, exist_ok=True)
+
+                            with (
+                                source.open(item, pwd=pwd) as member,
+                                open(target, "wb") as output_file,
+                            ):
+                                while True:
+                                    chunk = member.read(1024 * 1024)
+                                    if not chunk:
+                                        break
+                                    output_file.write(chunk)
+                                    done_bytes += len(chunk)
+                                    if progress_callback:
+                                        progress_callback(
+                                            done_bytes, total_bytes
+                                        )
+                    finally:
+                        if source is not zf:
+                            source.close()
 
             elif suffix == ".7z":
 
@@ -277,7 +357,25 @@ def extract_archive(
                     for name in zf.getnames():
                         safe_member_path(destination, name)
 
-                    zf.extractall(path=destination)
+                    if progress_callback and _ByteProgressCallback:
+                        try:
+                            total_bytes = zf.archiveinfo().uncompressed
+                        except Exception:
+                            total_bytes = sum(
+                                f.uncompressed for f in zf.list()
+                            )
+                        callback = _ByteProgressCallback(
+                            progress_callback, total_bytes
+                        )
+                        try:
+                            zf.extractall(
+                                path=destination, callback=callback
+                            )
+                        except TypeError:
+                            # Older py7zr releases have no callback kwarg.
+                            zf.extractall(path=destination)
+                    else:
+                        zf.extractall(path=destination)
 
             elif suffix == ".rar":
 
@@ -305,10 +403,36 @@ def extract_archive(
                     for item in rf.infolist():
                         safe_member_path(destination, item.filename)
 
-                    rf.extractall(
-                        path=destination,
-                        pwd=password if password_supplied else None
+                    total_bytes = sum(
+                        item.file_size
+                        for item in items
+                        if not is_directory_member(item)
                     )
+
+                    pwd = password if password_supplied else None
+
+                    for item in items:
+
+                        if is_directory_member(item):
+                            continue
+
+                        target = destination / item.filename
+                        target.parent.mkdir(parents=True, exist_ok=True)
+
+                        with (
+                            rf.open(item, pwd=pwd) as member,
+                            open(target, "wb") as output_file,
+                        ):
+                            while True:
+                                chunk = member.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                output_file.write(chunk)
+                                done_bytes += len(chunk)
+                                if progress_callback:
+                                    progress_callback(
+                                        done_bytes, total_bytes
+                                    )
 
             else:
                 raise ModInstallError(
@@ -596,7 +720,8 @@ def locate_mods(
 def prepare_archive(
     archive: Path,
     temp_root: Path,
-    password_provider: Callable[[Path, str | None], str | None] | None = None
+    password_provider: Callable[[Path, str | None], str | None] | None = None,
+    progress_callback: Callable[[int, int], None] | None = None
 ) -> list[PreparedMod]:
 
     archive_folder_name = archive.stem.strip()
@@ -611,7 +736,8 @@ def prepare_archive(
     extract_archive(
         archive,
         extracted_dir,
-        password_provider
+        password_provider,
+        progress_callback
     )
 
     located_mods = locate_mods(
@@ -962,6 +1088,35 @@ def install_archives(
 
     batch_seen = set()
 
+    # Progress is derived from bytes actually written by each archive.
+    # Archive N owns the range [(N-1)/count, N/count] of the whole bar.
+    archive_count = max(1, len(archives))
+    progress_lock = threading.Lock()
+    progress_state = {"value": 0}
+
+    def report_progress(value: int):
+        value = max(0, min(100, int(value)))
+        with progress_lock:
+            if value <= progress_state["value"]:
+                return
+            progress_state["value"] = value
+        post("progress", value)
+
+    def make_archive_progress(index: int):
+        base = 100.0 * (index - 1) / archive_count
+        span = 100.0 / archive_count
+
+        def report(done_bytes: int, total_bytes: int):
+            if total_bytes <= 0:
+                value = base
+            elif done_bytes >= total_bytes:
+                value = base + span
+            else:
+                value = base + span * (done_bytes / total_bytes)
+            report_progress(int(value))
+
+        return report
+
     try:
 
         with tempfile.TemporaryDirectory(
@@ -994,7 +1149,8 @@ def install_archives(
                     mods = prepare_archive(
                         archive,
                         item_temp,
-                        request_password
+                        request_password,
+                        make_archive_progress(index)
                     )
 
                     # Avoid duplicate Mod ID + Version inside the current batch.
@@ -1052,10 +1208,7 @@ def install_archives(
                         f"[跳过] {archive.name}: {exc}"
                     )
 
-                post(
-                    "progress",
-                    index
-                )
+                report_progress(100 * index // archive_count)
 
             # Step 2: Nothing valid.
             if not prepared:

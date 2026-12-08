@@ -13,7 +13,7 @@
 
 ## Dependencies:
 
-pip install py7zr rarfile pyzipper Send2Trash tkinterdnd2
+pip install py7zr rarfile pyzipper Send2Trash tkinterdnd2 Pillow
 
 ## Command:
-python -m PyInstaller --onefile --windowed --name Civ5ModInstaller --collect-all py7zr --collect-all rarfile --collect-all pyzipper --collect-all send2trash --collect-all tkinterdnd2 civ5_mod_installer.py
+python -m PyInstaller --onefile --windowed --name Civ5ModInstaller --collect-all py7zr --collect-all rarfile --collect-all pyzipper --collect-all send2trash --collect-all tkinterdnd2 --collect-all PIL --add-data "backImg/SP_Atlas_2.png;backImg" civ5_mod_installer.py

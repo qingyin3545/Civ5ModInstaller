@@ -28,10 +28,29 @@ MAX_NESTING_DEPTH = 8
 ZIP_AES_COMPRESS_TYPE = 99
 
 # Hardcoded UI switch: set to False to disable the background image.
-ENABLE_BACKGROUND_IMAGE = False
+ENABLE_BACKGROUND_IMAGE = True
 
 BACKGROUND_IMAGE = (
     Path(__file__).resolve().parent
     / "backImg"
     / "SP_Atlas_2.png"
 )
+
+# ------------------------------------------------------------
+# Art Deco / Civilization V inspired palette
+# ------------------------------------------------------------
+
+COLOR_BG = "#08131C"
+COLOR_PANEL = "#122533"
+COLOR_FIELD = "#0B1A26"
+COLOR_GOLD = "#C9A24B"
+COLOR_GOLD_LIGHT = "#E6CB8A"
+COLOR_GOLD_PRESSED = "#F2DC9E"
+COLOR_TEXT = "#F1E7D0"
+COLOR_MUTED = "#A9BCC8"
+COLOR_DANGER = "#D98B7A"
+
+FONT_UI = ("Microsoft YaHei UI", 9)
+FONT_HEADER = ("Microsoft YaHei UI", 10, "bold")
+FONT_TITLE = ("Microsoft YaHei UI", 16, "bold")
+FONT_SUBTITLE = ("Microsoft YaHei UI", 8)

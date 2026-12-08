@@ -3,6 +3,7 @@
 Tkinter user interface for the Civ5 Mod Archive Installer.
 """
 
+import ctypes
 import lzma
 import os
 import re
@@ -22,9 +23,11 @@ from tkinter import ttk, filedialog
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 try:
-    from PIL import Image, ImageTk
+    from PIL import Image, ImageDraw, ImageFont, ImageTk
 except ImportError:
     Image = None
+    ImageDraw = None
+    ImageFont = None
     ImageTk = None
 
 try:
@@ -51,6 +54,19 @@ from civ5_config import (
     DEFAULT_OUTPUT_DIR,
     BACKGROUND_IMAGE,
     ENABLE_BACKGROUND_IMAGE,
+    COLOR_BG,
+    COLOR_PANEL,
+    COLOR_FIELD,
+    COLOR_GOLD,
+    COLOR_GOLD_LIGHT,
+    COLOR_GOLD_PRESSED,
+    COLOR_TEXT,
+    COLOR_MUTED,
+    COLOR_DANGER,
+    FONT_UI,
+    FONT_HEADER,
+    FONT_TITLE,
+    FONT_SUBTITLE,
 )
 
 from civ5_logic import (
@@ -72,6 +88,1310 @@ from civ5_logic import (
 
 
 # ============================================================
+# Art Deco button
+# ============================================================
+
+_FONT_REGULAR = "C:/Windows/Fonts/msyh.ttc"
+_FONT_BOLD = "C:/Windows/Fonts/msyhbd.ttc"
+
+
+def _get_background_owner(widget):
+    """Find the background image owner inside the same top-level window."""
+    toplevel = widget.winfo_toplevel()
+    current = widget.master
+    while current is not None:
+        if hasattr(current, "background_photo"):
+            return current
+        if current is toplevel or isinstance(current, tk.Toplevel):
+            break
+        current = getattr(current, "master", None)
+    return None
+
+
+def _paint_background_slice(canvas, owner, tag="backdrop"):
+    """Paint the owner's background slice behind a canvas widget."""
+    canvas.delete(tag)
+    if owner is None or getattr(owner, "background_photo", None) is None:
+        return
+    try:
+        x = canvas.winfo_rootx() - owner.background_canvas.winfo_rootx()
+        y = canvas.winfo_rooty() - owner.background_canvas.winfo_rooty()
+        canvas.create_image(
+            owner.background_offset[0] - x,
+            owner.background_offset[1] - y,
+            image=owner.background_photo,
+            anchor="nw",
+            tags=tag
+        )
+        canvas.tag_lower(tag)
+    except (tk.TclError, AttributeError):
+        pass
+
+
+class RoundedWidget(tk.Canvas):
+    """Canvas wrapper that gives a rectangular widget rounded corners.
+
+    The real widget is embedded in the Canvas and inset by ``padding``. The
+    Canvas paints a rounded field behind it, so the square widget corners sit
+    on the same colour instead of showing a hard rectangle.
+    """
+
+    def __init__(
+        self,
+        master,
+        widget_factory,
+        radius=6,
+        padding=2,
+        fill=COLOR_FIELD,
+        outline=COLOR_GOLD,
+        **kw
+    ):
+        self._radius = radius
+        self._padding = padding
+        self._fill = fill
+        self._outline = outline
+        self._focused = False
+
+        try:
+            backdrop_color = master.winfo_toplevel().cget("bg")
+        except (tk.TclError, AttributeError):
+            backdrop_color = COLOR_PANEL
+
+        super().__init__(
+            master,
+            highlightthickness=0,
+            bd=0,
+            bg=backdrop_color,
+            **kw
+        )
+
+        self._background_owner = _get_background_owner(self)
+        self._field_photo = None
+        self._user_widget = widget_factory(self)
+        self._window_item = self.create_window(
+            0, 0, window=self._user_widget, anchor="nw", tags="content"
+        )
+
+        # With radius 6 and padding 2 the inset stays at 4, the same as
+        # the old padding, so the field keeps its original height while
+        # still leaving enough room for full-height CJK glyphs.
+        inset = self._padding + max(2, int(self._radius * 0.4))
+        self.configure(
+            width=self._user_widget.winfo_reqwidth() + 2 * padding,
+            height=self._user_widget.winfo_reqheight() + 2 * inset
+        )
+
+        # Replace the native blue focus ring with a gold highlight on our
+        # own rounded border, matching the button's hover state.
+        try:
+            self._user_widget.configure(highlightthickness=0)
+        except (tk.TclError, AttributeError):
+            pass
+        self._user_widget.bind("<FocusIn>", self._on_focus, add="+")
+        self._user_widget.bind("<FocusOut>", self._on_focus, add="+")
+
+        self.bind("<Configure>", self._on_configure, add="+")
+        self.bind("<Expose>", lambda _event: self._redraw(), add="+")
+        self.after_idle(self._redraw)
+
+    @property
+    def widget(self):
+        return self._user_widget
+
+    def _on_focus(self, _event):
+        focused = bool(self._user_widget.focus_get() == self._user_widget)
+        if focused != self._focused:
+            self._focused = focused
+            self._redraw()
+
+    def _on_configure(self, _event):
+        self._redraw()
+
+    def _draw_backdrop(self):
+        _paint_background_slice(self, self._background_owner)
+
+    def _draw_rounded_rect(self, box, radius, tags):
+        x1, y1, x2, y2 = box
+        r = max(1, min(radius, (x2 - x1) // 2, (y2 - y1) // 2))
+
+        self.create_rectangle(
+            x1 + r, y1, x2 - r, y2,
+            fill=self._fill, outline="", tags=tags
+        )
+        self.create_rectangle(
+            x1, y1 + r, x2, y2 - r,
+            fill=self._fill, outline="", tags=tags
+        )
+
+        # Tk measures arc angles counter-clockwise from 3 o'clock. The
+        # quarter circle that belongs INSIDE the rounded rectangle is the
+        # opposite quadrant from the corner position.
+        corners = (
+            (x1, y1, 270),
+            (x2, y1, 180),
+            (x2, y2, 90),
+            (x1, y2, 0)
+        )
+        for cx, cy, start in corners:
+            self.create_arc(
+                cx - r, cy - r, cx + r, cy + r,
+                start=start, extent=90,
+                fill=self._fill, outline="", tags=tags
+            )
+
+        self.create_line(
+            x1 + r, y1, x2 - r, y1,
+            fill=self._outline, width=1, tags=tags
+        )
+        self.create_line(
+            x1 + r, y2, x2 - r, y2,
+            fill=self._outline, width=1, tags=tags
+        )
+        self.create_line(
+            x1, y1 + r, x1, y2 - r,
+            fill=self._outline, width=1, tags=tags
+        )
+        self.create_line(
+            x2, y1 + r, x2, y2 - r,
+            fill=self._outline, width=1, tags=tags
+        )
+        for cx, cy, start in corners:
+            self.create_arc(
+                cx - r, cy - r, cx + r, cy + r,
+                start=start, extent=90, style="arc",
+                outline=self._outline, width=1, tags=tags
+            )
+
+    def _draw_field_image(self, width, height):
+        """Draw an antialiased rounded field, matching the button style."""
+        self.delete("field")
+        if Image is None:
+            original_outline = self._outline
+            if self._focused:
+                self._outline = COLOR_GOLD_LIGHT
+            self._draw_rounded_rect(
+                (0, 0, width - 1, height - 1),
+                self._radius,
+                "field"
+            )
+            self._outline = original_outline
+            return
+
+        scale = 3
+        image = Image.new(
+            "RGBA", (width * scale, height * scale), (0, 0, 0, 0)
+        )
+        draw = ImageDraw.Draw(image)
+        draw.rounded_rectangle(
+            (0, 0, width * scale - 1, height * scale - 1),
+            radius=self._radius * scale,
+            fill=self._fill,
+            outline=COLOR_GOLD_LIGHT if self._focused else self._outline,
+            width=scale
+        )
+        image = image.resize(
+            (width, height), Image.Resampling.LANCZOS
+        )
+        self._field_photo = ImageTk.PhotoImage(image)
+        self.create_image(
+            0, 0, image=self._field_photo, anchor="nw", tags="field"
+        )
+
+    def _redraw(self):
+        self._draw_backdrop()
+
+        width = self.winfo_width()
+        height = self.winfo_height()
+        if width <= 1 or height <= 1:
+            return
+
+        self._draw_field_image(width, height)
+
+        # Keep the embedded widget's square corners inside the rounded field.
+        inset = self._padding + max(2, int(self._radius * 0.4))
+        self.itemconfigure(
+            self._window_item,
+            width=max(1, width - 2 * inset),
+            height=max(1, height - 2 * inset)
+        )
+        self.coords(self._window_item, inset, inset)
+        self.tag_lower("field", "content")
+
+
+class RoundedProgress(tk.Canvas):
+    """Determinate progress bar with the same rounded style as the fields."""
+
+    def __init__(self, master, value=0, maximum=100, height=20, **kw):
+        self._value = value
+        self._displayed = value
+        self._target = value
+        self._after_id = None
+        self._maximum = maximum
+        self._photo = None
+
+        try:
+            backdrop_color = master.winfo_toplevel().cget("bg")
+        except (tk.TclError, AttributeError):
+            backdrop_color = COLOR_PANEL
+
+        super().__init__(
+            master,
+            width=100,
+            height=height,
+            highlightthickness=0,
+            bd=0,
+            bg=backdrop_color,
+            **kw
+        )
+
+        self._background_owner = _get_background_owner(self)
+        self.bind("<Configure>", lambda _event: self._redraw(), add="+")
+        self.bind("<Expose>", lambda _event: self._redraw(), add="+")
+        self.after_idle(self._redraw)
+
+    def configure(self, **kw):
+        changed = False
+        if "value" in kw:
+            target = float(kw.pop("value"))
+            self._target = target
+            self._value = target
+            if target <= self._displayed:
+                self._displayed = target
+                self._stop_animation()
+            else:
+                changed = True
+                self._start_animation()
+        if "maximum" in kw:
+            self._maximum = float(kw.pop("maximum"))
+        if kw:
+            super().configure(**kw)
+        if not changed:
+            self._redraw()
+
+    config = configure
+
+    def _stop_animation(self):
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except (tk.TclError, ValueError):
+                pass
+            self._after_id = None
+
+    def _start_animation(self):
+        if self._after_id is not None:
+            return
+
+        def step():
+            self._after_id = None
+            try:
+                if not self.winfo_exists():
+                    return
+                diff = self._target - self._displayed
+                if diff <= 0.001:
+                    self._displayed = self._target
+                    self._redraw()
+                    return
+                self._displayed += max(0.25, diff / 6)
+                if self._displayed > self._target:
+                    self._displayed = self._target
+                self._redraw()
+                if self._displayed < self._target:
+                    self._after_id = self.after(40, step)
+            except tk.TclError:
+                pass
+
+        self._after_id = self.after(40, step)
+
+    def cget(self, key):
+        if key == "value":
+            return self._value
+        if key == "maximum":
+            return self._maximum
+        return super().cget(key)
+
+    def _draw_backdrop(self):
+        _paint_background_slice(self, self._background_owner)
+
+    def _redraw(self):
+        self.delete("progress")
+        self._draw_backdrop()
+
+        width = self.winfo_width()
+        height = self.winfo_height()
+        if width <= 1 or height <= 1:
+            return
+
+        ratio = min(1.0, max(0.0, self._displayed / max(1.0, self._maximum)))
+
+        if Image is None:
+            self.create_rectangle(
+                0, 0, width - 1, height - 1,
+                fill=COLOR_FIELD, outline=COLOR_GOLD, tags="progress"
+            )
+            inner_w = max(1, width - 6)
+            self.create_rectangle(
+                2, 2,
+                2 + max(1, int(inner_w * ratio)),
+                height - 3,
+                fill=COLOR_GOLD, outline=None, tags="progress"
+            )
+            return
+
+        scale = 3
+        image = Image.new(
+            "RGBA", (width * scale, height * scale), (0, 0, 0, 0)
+        )
+        draw = ImageDraw.Draw(image)
+        box = (0, 0, width * scale - 1, height * scale - 1)
+        radius = min(6 * scale, (box[3] - box[1]) // 2)
+        draw.rounded_rectangle(
+            box,
+            radius=radius,
+            fill=COLOR_FIELD,
+            outline=COLOR_GOLD,
+            width=scale
+        )
+
+        inner_left = 2 * scale
+        inner_top = 2 * scale
+        inner_right = box[2] - 2 * scale
+        inner_bottom = box[3] - 2 * scale
+        inner_w = max(0, inner_right - inner_left + 1)
+        filled = int(inner_w * ratio)
+        if filled > 0:
+            fill_height = inner_bottom - inner_top + 1
+            draw.rounded_rectangle(
+                (
+                    inner_left, inner_top,
+                    inner_left + filled - 1, inner_bottom
+                ),
+                radius=min(
+                    max(1, radius - scale),
+                    filled // 2,
+                    fill_height // 2
+                ),
+                fill=COLOR_GOLD,
+                outline=None
+            )
+
+        image = image.resize((width, height), Image.Resampling.LANCZOS)
+
+        self._photo = ImageTk.PhotoImage(image)
+        self.create_image(
+            0, 0, image=self._photo, anchor="nw", tags="progress"
+        )
+
+
+class DecoScrollbar(tk.Canvas):
+    """Vertical scrollbar with a rounded capsule thumb and triangle arrows.
+
+    Drops in wherever a ``ttk.Scrollbar(orient="vertical")`` was used: it
+    exposes ``set(first, last)`` for the widget's yscrollcommand and calls
+    ``command`` with the same signatures ttk uses. Everything is painted on
+    a Canvas so the thumb can be a smooth rounded capsule in the Civ V
+    palette instead of the flat ttk rectangle.
+    """
+
+    ARROW_H = 15
+
+    def __init__(self, master, command=None, width=16, height=96, **kw):
+        self._command = command
+        self._first = 0.0
+        self._last = 1.0
+        self._photo = None
+        self._press = None
+
+        try:
+            backdrop_color = master.winfo_toplevel().cget("bg")
+        except (tk.TclError, AttributeError):
+            backdrop_color = COLOR_PANEL
+
+        super().__init__(
+            master,
+            width=width,
+            height=height,
+            highlightthickness=0,
+            bd=0,
+            bg=backdrop_color,
+            cursor="",
+            **kw
+        )
+
+        self._background_owner = _get_background_owner(self)
+        self.bind("<Configure>", lambda _event: self._redraw(), add="+")
+        self.bind("<Expose>", lambda _event: self._redraw(), add="+")
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<MouseWheel>", self._on_wheel)
+        self.after_idle(self._redraw)
+
+    # -- ttk.Scrollbar compatible API --------------------------------
+    def set(self, first, last):
+        first = max(0.0, min(1.0, float(first)))
+        last = max(0.0, min(1.0, float(last)))
+        if first == self._first and last == self._last:
+            return
+        self._first = first
+        self._last = last
+        self._redraw()
+
+    def _invoke(self, *args):
+        if self._command is not None:
+            self._command(*args)
+
+    # -- geometry ----------------------------------------------------
+    def _geometry(self):
+        width = self.winfo_width()
+        height = self.winfo_height()
+        arrow = self.ARROW_H
+        track_top = arrow
+        track_bottom = max(track_top + 1, height - arrow)
+        track_h = track_bottom - track_top
+
+        visible = max(0.0, min(1.0, self._last - self._first))
+        thumb_h = max(14, int(track_h * visible))
+        thumb_h = min(thumb_h, track_h)
+        span = max(0.0001, 1.0 - visible)
+        thumb_y = track_top + int(
+            (track_h - thumb_h) * (self._first / span)
+        )
+        return width, height, arrow, track_top, track_bottom, thumb_y, thumb_h
+
+    # -- drawing -----------------------------------------------------
+    def _draw_backdrop(self):
+        _paint_background_slice(self, self._background_owner, tag="backdrop")
+
+    def _redraw(self):
+        self.delete("scroll")
+        self._draw_backdrop()
+
+        (
+            width, height, arrow, track_top,
+            track_bottom, thumb_y, thumb_h
+        ) = self._geometry()
+        # During creation/resize the widget can be only a few pixels wide.
+        # Guard the drawing geometry so PIL never receives x1 < x0; a later
+        # <Configure> event redraws once the widget has real dimensions.
+        if width < 12 or height < 30:
+            return
+
+        if Image is None:
+            self._draw_fallback(
+                width, arrow, track_top, track_bottom, thumb_y, thumb_h
+            )
+            return
+
+        scale = 3
+        big = Image.new(
+            "RGBA", (width * scale, height * scale), (0, 0, 0, 0)
+        )
+        draw = ImageDraw.Draw(big)
+
+        # Up / down triangle buttons, same gold as the thumb.
+        cx = width * scale / 2
+        tri_h = arrow * scale
+        tri_w = max(4, int(width * 0.45)) * scale
+        up = (cx, 2 * scale)
+        down = (cx, height * scale - 2 * scale)
+        draw.polygon(
+            [
+                (up[0], up[1] - tri_h / 2),
+                (up[0] - tri_w / 2, up[1] + tri_h / 2),
+                (up[0] + tri_w / 2, up[1] + tri_h / 2)
+            ],
+            fill=COLOR_GOLD
+        )
+        draw.polygon(
+            [
+                (down[0], down[1] + tri_h / 2),
+                (down[0] - tri_w / 2, down[1] - tri_h / 2),
+                (down[0] + tri_w / 2, down[1] - tri_h / 2)
+            ],
+            fill=COLOR_GOLD
+        )
+
+        # Rounded capsule thumb. Keep a slim dark keyline so it reads
+        # clearly against both the dark field and the background picture.
+        pad = 3 * scale
+        left = pad
+        right = max(left + 1, width * scale - pad - 1)
+        top = thumb_y * scale
+        bottom = max(top + 1, (thumb_y + thumb_h) * scale - 1)
+        box = (left, top, right, bottom)
+        radius = max(
+            0,
+            min((right - left) // 2, (bottom - top) // 2, 6 * scale)
+        )
+        draw.rounded_rectangle(
+            box,
+            radius=radius,
+            fill=COLOR_GOLD,
+            outline=COLOR_BG,
+            width=scale
+        )
+
+        image = big.resize((width, height), Image.Resampling.LANCZOS)
+        self._photo = ImageTk.PhotoImage(image)
+        self.create_image(
+            0, 0, image=self._photo, anchor="nw", tags="scroll"
+        )
+
+    def _draw_fallback(
+        self, width, arrow, track_top, track_bottom, thumb_y, thumb_h
+    ):
+        cx = width // 2
+        tri_w = max(4, int(width * 0.45))
+        self.create_polygon(
+            cx, 2, cx - tri_w // 2, arrow - 2,
+            cx + tri_w // 2, arrow - 2,
+            fill=COLOR_GOLD, tags="scroll"
+        )
+        self.create_polygon(
+            cx, self.winfo_height() - 2,
+            cx - tri_w // 2, track_bottom + 2,
+            cx + tri_w // 2, track_bottom + 2,
+            fill=COLOR_GOLD, tags="scroll"
+        )
+        self.create_rectangle(
+            3, thumb_y, width - 4, thumb_y + thumb_h - 1,
+            fill=COLOR_GOLD, outline=COLOR_BG, tags="scroll"
+        )
+
+    # -- interaction -------------------------------------------------
+    def _part_at(self, y):
+        (
+            _width, _height, arrow, track_top,
+            track_bottom, thumb_y, thumb_h
+        ) = self._geometry()
+        if y < track_top:
+            return "up"
+        if y >= track_bottom:
+            return "down"
+        if thumb_y <= y < thumb_y + thumb_h:
+            return "thumb"
+        return "above" if y < thumb_y else "below"
+
+    def _on_press(self, event):
+        (
+            _width, _height, arrow, track_top,
+            track_bottom, thumb_y, thumb_h
+        ) = self._geometry()
+        part = self._part_at(event.y)
+        self._press = (part, event.y, thumb_y)
+        if part == "up":
+            self._invoke("scroll", -1, "units")
+        elif part == "down":
+            self._invoke("scroll", 1, "units")
+        elif part == "above":
+            self._invoke("scroll", -1, "pages")
+        elif part == "below":
+            self._invoke("scroll", 1, "pages")
+
+    def _on_drag(self, event):
+        if self._press is None:
+            return
+        part, start_y, start_thumb_y = self._press
+        if part != "thumb":
+            return
+        (
+            _width, _height, arrow, track_top,
+            track_bottom, thumb_y, thumb_h
+        ) = self._geometry()
+        track_h = track_bottom - track_top
+        travel = max(1, track_h - thumb_h)
+        span = max(0.0001, 1.0 - (self._last - self._first))
+        delta = event.y - start_y
+        new_y = max(track_top, min(track_bottom - thumb_h, start_thumb_y + delta))
+        fraction = (new_y - track_top) / travel * span
+        self._invoke("moveto", max(0.0, min(1.0, fraction)))
+
+    def _on_release(self, _event):
+        self._press = None
+
+    def _on_wheel(self, event):
+        if event.delta == 0:
+            return
+        self._invoke("scroll", -1 if event.delta > 0 else 1, "units")
+
+
+class DecoButton(tk.Canvas):
+    """Rounded Civ V style button drawn on a transparent Canvas.
+
+    A tk.Button cannot have a transparent background, so the corners of a
+    rounded PNG show the widget's opaque bg as dark squares. Drawing the
+    button on a Canvas that first paints the matching slice of the window
+    background makes the corners blend into the picture instead.
+    """
+
+    def __init__(
+        self,
+        master,
+        text="",
+        command=None,
+        primary=False,
+        font_size=12,
+        bold=False,
+        padx=18,
+        pady=7,
+        **kw
+    ):
+        self._text = str(text)
+        self._command = command
+        self._primary = primary
+        self._font_size = font_size
+        self._bold = bold
+        self._padx = padx
+        self._pady = pady
+        self._btn_state = kw.pop("state", "normal")
+        self._hover = False
+        self._pressed = False
+        self._images = {}
+
+        self._render_images()
+        first = self._images.get("normal")
+        width = first.width() if first is not None else 60
+        height = first.height() if first is not None else 30
+
+        try:
+            backdrop_color = master.winfo_toplevel().cget("bg")
+        except (tk.TclError, AttributeError):
+            backdrop_color = COLOR_PANEL
+
+        super().__init__(
+            master,
+            width=width,
+            height=height,
+            highlightthickness=0,
+            bd=0,
+            bg=backdrop_color,
+            **kw
+        )
+
+        self._background_owner = self._find_background_owner()
+
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Expose>", lambda _event: self._draw_backdrop(), add="+")
+
+        self._redraw()
+        self.after_idle(self._draw_backdrop)
+
+    def _find_background_owner(self):
+        return _get_background_owner(self)
+
+    def _render_images(self):
+        if Image is None:
+            return
+
+        # Render at 3x then downscale. At small sizes the bold YaHei font
+        # drops parts of some CJK glyphs (e.g. the side dots of 宀 in 安);
+        # supersampling keeps those strokes and smooths the rounded border.
+        scale = 3
+
+        try:
+            font = ImageFont.truetype(
+                _FONT_BOLD if self._bold else _FONT_REGULAR,
+                self._font_size * scale
+            )
+        except Exception:
+            font = ImageFont.load_default()
+
+        probe = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        bbox = probe.textbbox((0, 0), self._text, font=font)
+        text_width = (bbox[2] - bbox[0]) / scale
+        text_height = (bbox[3] - bbox[1]) / scale
+        width = int(text_width + 2 * self._padx)
+        height = int(text_height + 2 * self._pady)
+
+        styles = {
+            "normal": (COLOR_PANEL, COLOR_GOLD, COLOR_TEXT, 1),
+            "hover": ("#1B3446", COLOR_GOLD_LIGHT, "#FFFFFF", 1),
+            "pressed": (COLOR_FIELD, COLOR_GOLD_PRESSED,
+                        COLOR_GOLD_PRESSED, 2),
+            "disabled": ("#16232C", "#5A6B75", "#7A8B95", 1),
+        }
+        if self._primary:
+            styles = {
+                "normal": ("#162B3A", COLOR_GOLD, COLOR_TEXT, 2),
+                "hover": ("#1F3D50", COLOR_GOLD_LIGHT, "#FFFFFF", 2),
+                "pressed": (COLOR_FIELD, COLOR_GOLD_PRESSED,
+                            COLOR_GOLD_PRESSED, 2),
+                "disabled": ("#16232C", "#5A6B75", "#7A8B95", 1),
+            }
+
+        previous_images = self._images
+        images = {}
+
+        for name, (fill, outline, fg, border) in styles.items():
+            big = Image.new(
+                "RGBA", (width * scale, height * scale), (0, 0, 0, 0)
+            )
+            draw = ImageDraw.Draw(big)
+            draw.rounded_rectangle(
+                (0, 0, width * scale - 1, height * scale - 1),
+                radius=10 * scale,
+                fill=fill,
+                outline=outline,
+                width=border * scale
+            )
+            draw.text(
+                (
+                    int((width * scale - (bbox[2] - bbox[0])) / 2) - bbox[0],
+                    int((height * scale - (bbox[3] - bbox[1])) / 2) - bbox[1]
+                ),
+                self._text,
+                font=font,
+                fill=fg
+            )
+            image = big.resize(
+                (width, height), Image.Resampling.LANCZOS
+            )
+            images[name] = ImageTk.PhotoImage(image)
+
+        # Keep the previous set alive until the button has switched to the
+        # new image; otherwise Tk destroys an image that is still displayed.
+        self._previous_images = previous_images
+        self._images = images
+
+    def _image_for_state(self):
+        if self._btn_state == tk.DISABLED:
+            return self._images.get("disabled")
+        if self._pressed:
+            return self._images.get("pressed")
+        if self._hover:
+            return self._images.get("hover")
+        return self._images.get("normal")
+
+    def _draw_backdrop(self):
+        _paint_background_slice(self, self._background_owner)
+
+    def _redraw(self):
+        self.delete("button")
+        image = self._image_for_state()
+        if image is not None:
+            self.create_image(
+                0,
+                0,
+                image=image,
+                anchor="nw",
+                tags="button"
+            )
+
+    def _on_configure(self, _event):
+        self._draw_backdrop()
+        self._redraw()
+
+    def _on_enter(self, _event):
+        if self._btn_state != tk.DISABLED:
+            self._hover = True
+            self._redraw()
+
+    def _on_leave(self, _event):
+        self._hover = False
+        self._pressed = False
+        self._redraw()
+
+    def _on_press(self, _event):
+        if self._btn_state != tk.DISABLED:
+            self._pressed = True
+            self._redraw()
+
+    def _on_release(self, _event):
+        self._pressed = False
+        self._redraw()
+        if self._btn_state != tk.DISABLED and self._command is not None:
+            self._command()
+
+    def invoke(self):
+        if self._btn_state != tk.DISABLED and self._command is not None:
+            self._command()
+
+    def configure(self, cnf=None, **kw):
+        if cnf:
+            kw = {**cnf, **kw}
+
+        text_changed = "text" in kw
+        state_changed = "state" in kw
+
+        if text_changed:
+            self._text = str(kw.pop("text"))
+            self._render_images()
+            first = self._images.get("normal")
+            if first is not None:
+                tk.Canvas.configure(
+                    self,
+                    width=first.width(),
+                    height=first.height()
+                )
+
+        if state_changed:
+            self._btn_state = kw.pop("state")
+
+        if kw:
+            tk.Canvas.configure(self, **kw)
+
+        if text_changed or state_changed:
+            self._redraw()
+
+    config = configure
+
+    def cget(self, key):
+        if key == "text":
+            return self._text
+        if key == "state":
+            return self._btn_state
+        return tk.Canvas.cget(self, key)
+
+
+# ============================================================
+# Custom title bar
+# ============================================================
+
+def _windows_window_handle(window):
+    """Return the Win32 HWND for a Tk window, or None on other systems."""
+    if os.name != "nt":
+        return None
+    try:
+        return int(window.frame(), 16)
+    except (AttributeError, TypeError, ValueError, tk.TclError):
+        return None
+
+
+def _show_in_taskbar(window):
+    """Keep an override-redirect window visible in the Windows taskbar."""
+    hwnd = _windows_window_handle(window)
+    if hwnd is None:
+        return
+
+    try:
+        user32 = ctypes.windll.user32
+        get_long = user32.GetWindowLongPtrW
+        set_long = user32.SetWindowLongPtrW
+        get_long.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        get_long.restype = ctypes.c_longlong
+        set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong]
+        set_long.restype = ctypes.c_longlong
+
+        GWL_EXSTYLE = -20
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_APPWINDOW = 0x00040000
+
+        style = get_long(hwnd, GWL_EXSTYLE)
+        style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        set_long(hwnd, GWL_EXSTYLE, style)
+    except Exception:
+        pass
+
+
+def _foreground_belongs_to_app():
+    """Return True when the foreground window belongs to this process."""
+
+    if os.name != "nt":
+        return True
+
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+
+        pid = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return pid.value == os.getpid()
+    except Exception:
+        # If the Win32 query fails, fall back to re-lifting unconditionally
+        # rather than risk leaving a modal dialog invisible.
+        return True
+
+
+def _restore_modal_window(window):
+    """Raise a modal dialog that was hidden behind the main window."""
+
+    hwnd = _windows_window_handle(window)
+    if hwnd is not None:
+        try:
+            user32 = ctypes.windll.user32
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        except Exception:
+            pass
+
+    try:
+        window.lift()
+    except tk.TclError:
+        pass
+
+
+def keep_modal_visible(dialog, interval=120):
+    """Keep a borderless modal dialog visible while this app is foreground.
+
+    grab_set() redirects focus events to the dialog itself, so binding to the
+    parent's <FocusIn> is not reliable: after switching to another application
+    and back, the main window can be raised above the dialog and the dialog
+    becomes invisible while still holding the grab. Polling the Win32
+    foreground window lets us re-lift the dialog only when our own process is
+    active, without stealing topmost status from other apps.
+    """
+
+    def check():
+        try:
+            if not dialog.winfo_exists():
+                return
+            if _foreground_belongs_to_app():
+                _restore_modal_window(dialog)
+        except tk.TclError:
+            return
+
+        dialog.after(interval, check)
+
+    dialog.after(interval, check)
+
+
+def _minimize_window(window):
+    """Minimize a borderless window without hitting Tk's override-redirect guard."""
+    hwnd = _windows_window_handle(window)
+    if hwnd is not None:
+        try:
+            ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
+            return
+        except Exception:
+            pass
+    window.iconify()
+
+
+def _apply_rounded_corners(window):
+    """Use the Windows 11 DWM rounded-corner preference for the window."""
+    hwnd = _windows_window_handle(window)
+    if hwnd is None:
+        return
+
+    try:
+        rounded = not getattr(window, "_custom_maximized", False)
+        preference = ctypes.c_int(2 if rounded else 1)
+        # DWMWA_WINDOW_CORNER_PREFERENCE: 1 = don't round, 2 = round.
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(
+            hwnd, 33, ctypes.byref(preference), 4
+        )
+    except Exception:
+        pass
+
+
+def _place_window_centered(window, parent=None):
+    """Place a window at the center of its parent, or of the screen."""
+
+    window.update_idletasks()
+
+    width = window.winfo_width()
+    height = window.winfo_height()
+    if width <= 1 or height <= 1:
+        width = window.winfo_reqwidth()
+        height = window.winfo_reqheight()
+
+    if parent is not None:
+        try:
+            if parent.winfo_exists():
+                base_x = parent.winfo_rootx()
+                base_y = parent.winfo_rooty()
+                base_w = parent.winfo_width()
+                base_h = parent.winfo_height()
+            else:
+                parent = None
+        except tk.TclError:
+            parent = None
+
+    if parent is None:
+        base_x = 0
+        base_y = 0
+        base_w = window.winfo_screenwidth()
+        base_h = window.winfo_screenheight()
+
+    x = base_x + (base_w - width) // 2
+    y = base_y + (base_h - height) // 2
+
+    screen_w = window.winfo_screenwidth()
+    screen_h = window.winfo_screenheight()
+    x = max(0, min(x, max(0, screen_w - width)))
+    y = max(0, min(y, max(0, screen_h - height)))
+
+    window.geometry(f"+{x}+{y}")
+
+
+def center_window(window, parent=None):
+    """Center ``window`` now and again once Tk has finished mapping it.
+
+    Borderless Toplevels can report a 1x1 size during construction. The idle
+    pass makes sure the final position uses the real size.
+    """
+
+    _place_window_centered(window, parent)
+
+    def re_center():
+        try:
+            if window.winfo_exists():
+                _place_window_centered(window, parent)
+        except tk.TclError:
+            pass
+
+    window.after_idle(re_center)
+
+
+def apply_custom_titlebar(
+    window,
+    title: str,
+    resizable: bool = False,
+    min_size: tuple[int, int] | None = None,
+    close_command=None
+):
+    """Replace the native title bar with a dark/gold Art Deco one."""
+
+    window.overrideredirect(True)
+    # Tk rewrites the extended style while mapping the window, so apply the
+    # taskbar flag afterwards. This keeps minimize/restore usable.
+    window.bind(
+        "<Map>",
+        lambda event: (
+            _show_in_taskbar(window),
+            _apply_rounded_corners(window)
+        ),
+        add="+"
+    )
+    window.bind(
+        "<Configure>",
+        lambda event: _apply_rounded_corners(window),
+        add="+"
+    )
+    window.after(0, lambda: _apply_rounded_corners(window))
+
+    bar = tk.Frame(
+        window,
+        bg=COLOR_PANEL,
+        height=36
+    )
+
+    bar.pack(
+        fill="x",
+        side="top"
+    )
+
+    bar.pack_propagate(False)
+
+    tk.Frame(
+        bar,
+        bg=COLOR_GOLD,
+        height=1
+    ).pack(
+        fill="x",
+        side="bottom"
+    )
+
+    label = tk.Label(
+        bar,
+        text=title,
+        bg=COLOR_PANEL,
+        fg=COLOR_GOLD_LIGHT,
+        font=FONT_HEADER,
+        anchor="w",
+        padx=12
+    )
+
+    label.pack(
+        side="left",
+        fill="both",
+        expand=True
+    )
+
+    def make_title_button(text, command):
+        """Title bar button with explicit normal / hover / pressed states."""
+
+        button = tk.Button(
+            bar,
+            text=text,
+            command=command,
+            bg=COLOR_PANEL,
+            fg=COLOR_GOLD,
+            activebackground=COLOR_PANEL,
+            activeforeground=COLOR_BG,
+            bd=0,
+            relief="flat",
+            width=3,
+            cursor="hand2",
+            font=FONT_UI
+        )
+
+        state = {"hovered": False, "pressed": False}
+
+        def apply_colors(bg, fg):
+            # Set both normal and active colors: relying only on Tk's
+            # activebackground does not reliably fire for borderless windows.
+            button.configure(
+                bg=bg,
+                fg=fg,
+                activebackground=bg,
+                activeforeground=fg
+            )
+
+        def show_normal():
+            apply_colors(COLOR_PANEL, COLOR_GOLD)
+
+        def show_hover():
+            apply_colors(COLOR_GOLD, COLOR_BG)
+
+        def show_pressed():
+            apply_colors(COLOR_GOLD_PRESSED, COLOR_BG)
+
+        def on_enter(_event):
+            state["hovered"] = True
+            if not state["pressed"]:
+                show_hover()
+
+        def on_leave(_event):
+            state["hovered"] = False
+            state["pressed"] = False
+            show_normal()
+
+        def on_press(_event):
+            state["pressed"] = True
+            show_pressed()
+
+        def on_release(_event):
+            if not button.winfo_exists():
+                return
+            state["pressed"] = False
+            if state["hovered"]:
+                show_hover()
+            else:
+                show_normal()
+
+        button.bind("<Enter>", on_enter)
+        button.bind("<Leave>", on_leave)
+        button.bind("<ButtonPress-1>", on_press)
+        button.bind("<ButtonRelease-1>", on_release)
+
+        return button
+
+    def close():
+        if close_command is not None:
+            close_command()
+        else:
+            window.destroy()
+
+    make_title_button("×", close).pack(
+        side="right",
+        fill="y"
+    )
+
+    def toggle_maximize():
+        if getattr(window, "_custom_maximized", False):
+            window.geometry(window._custom_normal_geometry)
+            window._custom_maximized = False
+        else:
+            window._custom_normal_geometry = window.geometry()
+            window.geometry(
+                f"{window.winfo_screenwidth()}x"
+                f"{window.winfo_screenheight()}+0+0"
+            )
+            window._custom_maximized = True
+
+    if resizable:
+
+        make_title_button("□", toggle_maximize).pack(
+            side="right",
+            fill="y"
+        )
+
+        bar.bind(
+            "<Double-Button-1>",
+            lambda event: toggle_maximize()
+        )
+
+        label.bind(
+            "<Double-Button-1>",
+            lambda event: toggle_maximize()
+        )
+
+    make_title_button("−", lambda: _minimize_window(window)).pack(
+        side="right",
+        fill="y"
+    )
+
+    def start_move(event):
+        window._custom_drag_x = (
+            event.x_root - window.winfo_x()
+        )
+        window._custom_drag_y = (
+            event.y_root - window.winfo_y()
+        )
+
+    def do_move(event):
+        if getattr(window, "_custom_maximized", False):
+            return
+
+        x = event.x_root - window._custom_drag_x
+        y = event.y_root - window._custom_drag_y
+
+        window.geometry(f"+{x}+{y}")
+
+    for widget in (bar, label):
+        widget.bind("<ButtonPress-1>", start_move)
+        widget.bind("<B1-Motion>", do_move)
+
+    if resizable:
+
+        grip = tk.Frame(
+            window,
+            bg=COLOR_GOLD,
+            width=14,
+            height=14,
+            cursor="sizing"
+        )
+
+        grip.place(
+            relx=1.0,
+            rely=1.0,
+            anchor="se"
+        )
+
+        def start_resize(event):
+            window._custom_resize_x = event.x_root
+            window._custom_resize_y = event.y_root
+            window._custom_resize_w = window.winfo_width()
+            window._custom_resize_h = window.winfo_height()
+
+        def do_resize(event):
+            min_w, min_h = min_size or (200, 150)
+
+            width = max(
+                min_w,
+                (
+                    window._custom_resize_w
+                    + event.x_root
+                    - window._custom_resize_x
+                )
+            )
+
+            height = max(
+                min_h,
+                (
+                    window._custom_resize_h
+                    + event.y_root
+                    - window._custom_resize_y
+                )
+            )
+
+            window.geometry(f"{width}x{height}")
+
+        grip.bind("<ButtonPress-1>", start_resize)
+        grip.bind("<B1-Motion>", do_resize)
+
+    return bar
+
+
+# ============================================================
 # Conflict dialog
 # ============================================================
 
@@ -90,8 +1410,15 @@ class ArchivePasswordDialog(tk.Toplevel):
         self.cancelled = True
 
         self.title("需要压缩包密码")
+        self.configure(bg=COLOR_PANEL)
         self.resizable(False, False)
         self.transient(parent)
+
+        apply_custom_titlebar(
+            self,
+            "需要压缩包密码",
+            close_command=self.on_cancel
+        )
 
         container = ttk.Frame(self, padding=18)
         container.pack(fill="both", expand=True)
@@ -106,53 +1433,70 @@ class ArchivePasswordDialog(tk.Toplevel):
         if error:
             ttk.Label(
                 container,
-                text=error,
-                foreground="#C00000"
+            text=error,
+            foreground=COLOR_DANGER
             ).pack(anchor="w", pady=(10, 0))
 
-        self.password_entry = ttk.Entry(
+        password_field = RoundedWidget(
             container,
-            show="*",
-            width=48
+            lambda canvas: ttk.Entry(
+                canvas,
+                show="*",
+                width=48
+            )
         )
-        self.password_entry.pack(fill="x", pady=(12, 0))
+        self.password_entry = password_field.widget
+        password_field.pack(fill="x", pady=(12, 0))
 
         buttons = ttk.Frame(container)
         buttons.pack(fill="x", pady=(14, 0))
 
-        ttk.Button(
+        DecoButton(
             buttons,
             text="取消",
             command=self.on_cancel
         ).pack(side="right")
 
-        ttk.Button(
+        DecoButton(
             buttons,
             text="继续",
-            command=self.on_continue
+            command=self.on_continue,
+            primary=True
         ).pack(side="right", padx=(0, 8))
 
         self.protocol("WM_DELETE_WINDOW", self.on_cancel)
         self.bind("<Escape>", lambda _event: self.on_cancel())
         self.bind("<Return>", lambda _event: self.on_continue())
 
-        self.update_idletasks()
-        x = parent.winfo_rootx() + (
-            parent.winfo_width() - self.winfo_width()
-        ) // 2
-        y = parent.winfo_rooty() + (
-            parent.winfo_height() - self.winfo_height()
-        ) // 2
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
+        center_window(self, parent)
+        self.lift()
+        self.focus_force()
 
         self.grab_set()
+        keep_modal_visible(self)
         self.password_entry.focus_set()
+
+        # The parent FocusIn binding is a best-effort extra; grab_set()
+        # redirects focus to the dialog, so keep_modal_visible() above is the
+        # reliable mechanism that restores the dialog after an app switch.
+        parent.bind(
+            "<FocusIn>", self._restore_on_parent_focus, add="+"
+        )
 
     def on_continue(self):
 
         self.password = self.password_entry.get()
         self.cancelled = False
         self.destroy()
+
+    def _restore_on_parent_focus(self, _event):
+        if self.winfo_exists():
+            self.lift()
+            self.focus_force()
+            try:
+                self.password_entry.focus_set()
+            except tk.TclError:
+                pass
 
     def on_cancel(self):
 
@@ -173,6 +1517,8 @@ class ConflictDialog(tk.Toplevel):
 
         self.title("发现模组冲突")
 
+        self.configure(bg=COLOR_PANEL)
+
         self.geometry("600x400")
 
         self.minsize(500, 300)
@@ -182,6 +1528,15 @@ class ConflictDialog(tk.Toplevel):
         self.transient(parent)
 
         self.grab_set()
+        keep_modal_visible(self)
+
+        apply_custom_titlebar(
+            self,
+            "发现模组冲突",
+            resizable=True,
+            min_size=(500, 300),
+            close_command=self.on_cancel
+        )
 
         container = ttk.Frame(
             self,
@@ -216,15 +1571,26 @@ class ConflictDialog(tk.Toplevel):
             expand=True
         )
 
-        text = tk.Text(
+        text_field = RoundedWidget(
             frame,
-            wrap="word",
-            height=10
+            lambda canvas: tk.Text(
+                canvas,
+                wrap="word",
+                height=10,
+                bg=COLOR_FIELD,
+                fg=COLOR_TEXT,
+                insertbackground=COLOR_TEXT,
+                selectbackground=COLOR_GOLD,
+                selectforeground=COLOR_BG,
+                highlightthickness=0,
+                bd=0,
+                relief="flat"
+            )
         )
+        text = text_field.widget
 
-        scrollbar = ttk.Scrollbar(
+        scrollbar = DecoScrollbar(
             frame,
-            orient="vertical",
             command=text.yview
         )
 
@@ -232,7 +1598,7 @@ class ConflictDialog(tk.Toplevel):
             yscrollcommand=scrollbar.set
         )
 
-        text.pack(
+        text_field.pack(
             side="left",
             fill="both",
             expand=True
@@ -254,19 +1620,13 @@ class ConflictDialog(tk.Toplevel):
         text.configure(state="disabled")
 
         # Only one action button.
-        tk.Button(
+        DecoButton(
             container,
             text="继续",
             command=self.on_continue,
-            font=("Microsoft YaHei UI", 10, "bold"),
-            bg="#0078D4",
-            fg="white",
-            activebackground="#0063B1",
-            activeforeground="white",
-            relief="flat",
-            cursor="hand2",
-            padx=32,
-            pady=8
+            primary=True,
+            font_size=14,
+            bold=True
         ).pack(
             pady=(12, 0)
         )
@@ -276,21 +1636,21 @@ class ConflictDialog(tk.Toplevel):
             self.on_cancel
         )
 
-        self.update_idletasks()
+        center_window(self, parent)
+        self.lift()
+        self.focus_force()
 
-        x = (
-            parent.winfo_rootx()
-            + (parent.winfo_width() - self.winfo_width()) // 2
+        # keep_modal_visible() above restores this dialog after an app switch;
+        # the FocusIn binding remains as a lightweight best-effort extra.
+        parent.bind(
+            "<FocusIn>", self._restore_on_parent_focus, add="+"
         )
+        self.bind("<Escape>", lambda _event: self.on_cancel())
 
-        y = (
-            parent.winfo_rooty()
-            + (parent.winfo_height() - self.winfo_height()) // 2
-        )
-
-        self.geometry(
-            f"+{max(0, x)}+{max(0, y)}"
-        )
+    def _restore_on_parent_focus(self, _event):
+        if self.winfo_exists():
+            self.lift()
+            self.focus_force()
 
     def on_continue(self):
 
@@ -315,11 +1675,21 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         super().__init__()
 
-        self.title("Civ5 模组包解压器 v2.2")
+        self._setup_styles()
 
-        self.geometry("760x580")
+        apply_custom_titlebar(
+            self,
+            "Civ5 模组包解压器 v2.2 --By Qingyin3545",
+            resizable=True,
+            min_size=(680, 560),
+            close_command=self.destroy
+        )
 
-        self.minsize(680, 520)
+        self.title("Civ5 模组包解压器 v2.2 --By Qingyin3545")
+
+        self.geometry("760x640")
+
+        self.minsize(680, 600)
 
         self.archive_paths = []
 
@@ -336,6 +1706,10 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         self.installing = False
 
         self.build_ui()
+
+        # Center the main window first; modal dialogs centered on it will then
+        # also appear centered on screen instead of following the WM slot.
+        center_window(self)
 
         self._queue_after_id = None
 
@@ -360,6 +1734,135 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             pass
 
         self._queue_after_id = None
+
+    # --------------------------------------------------------
+    # Art Deco theme
+    # --------------------------------------------------------
+
+    def _setup_styles(self):
+        """Apply a dark, brass-trimmed Civilization V style theme."""
+
+        self.configure(bg=COLOR_BG)
+
+        self.style = ttk.Style(self)
+
+        try:
+            self.style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        self.style.configure(
+            ".",
+            font=FONT_UI,
+            foreground=COLOR_TEXT,
+            background=COLOR_PANEL
+        )
+
+        self.style.configure(
+            "TFrame",
+            background=COLOR_PANEL
+        )
+
+        self.style.configure(
+            "TLabel",
+            background=COLOR_PANEL,
+            foreground=COLOR_TEXT,
+            font=FONT_UI
+        )
+
+        self.style.configure(
+            "TButton",
+            background=COLOR_PANEL,
+            foreground=COLOR_TEXT,
+            bordercolor=COLOR_GOLD,
+            lightcolor=COLOR_GOLD,
+            darkcolor=COLOR_GOLD,
+            relief="flat",
+            padding=(10, 5),
+            font=FONT_UI
+        )
+
+        self.style.map(
+            "TButton",
+            background=[
+                ("active", COLOR_GOLD),
+                ("disabled", COLOR_FIELD)
+            ],
+            foreground=[
+                ("active", COLOR_BG),
+                ("disabled", COLOR_MUTED)
+            ]
+        )
+
+        self.style.configure(
+            "TEntry",
+            fieldbackground=COLOR_FIELD,
+            foreground=COLOR_TEXT,
+            insertcolor=COLOR_TEXT,
+            bordercolor=COLOR_FIELD,
+            lightcolor=COLOR_FIELD,
+            focuscolor=COLOR_FIELD,
+            focusthickness=0,
+            relief="flat",
+            padding=5
+        )
+
+        # Keep the native focus ring in the theme palette as a fallback;
+        # RoundedWidget normally hides it and highlights its own border.
+        self.style.map(
+            "TEntry",
+            bordercolor=[("focus", COLOR_FIELD), ("!focus", COLOR_FIELD)],
+            lightcolor=[("focus", COLOR_FIELD), ("!focus", COLOR_FIELD)]
+        )
+
+        # Slim, arrowless scrollbar in the same gold/dark palette as the
+        # resize grip, instead of the bulky default Windows-looking one.
+        self.style.layout(
+            "Vertical.TScrollbar",
+            [
+                (
+                    "Vertical.Scrollbar.trough",
+                    {
+                        "children": [
+                            (
+                                "Vertical.Scrollbar.thumb",
+                                {"sticky": "nswe"}
+                            )
+                        ],
+                        "sticky": "ns"
+                    }
+                )
+            ]
+        )
+        self.style.configure(
+            "Vertical.TScrollbar",
+            background=COLOR_GOLD,
+            troughcolor=COLOR_FIELD,
+            bordercolor=COLOR_FIELD,
+            lightcolor=COLOR_GOLD,
+            darkcolor=COLOR_GOLD,
+            arrowcolor=COLOR_GOLD,
+            arrowsize=6,
+            gripcount=0,
+            relief="flat"
+        )
+        self.style.map(
+            "Vertical.TScrollbar",
+            background=[
+                ("active", COLOR_GOLD_LIGHT),
+                ("pressed", COLOR_GOLD_LIGHT)
+            ]
+        )
+
+        self.style.configure(
+            "Horizontal.TProgressbar",
+            background=COLOR_GOLD,
+            troughcolor=COLOR_FIELD,
+            bordercolor=COLOR_GOLD,
+            lightcolor=COLOR_GOLD_LIGHT,
+            darkcolor=COLOR_GOLD,
+            thickness=10
+        )
 
     # --------------------------------------------------------
     # Background image
@@ -394,9 +1897,11 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             if Image is not None and ImageTk is not None:
 
                 try:
-                    self.background_source = Image.open(
-                        BACKGROUND_IMAGE
-                    ).convert("RGB")
+                    image = Image.open(BACKGROUND_IMAGE).convert("RGB")
+                    veil = Image.new("RGB", image.size, COLOR_BG)
+                    self.background_source = Image.blend(
+                        image, veil, 0.42
+                    )
                 except Exception:
                     self.background_source = None
 
@@ -567,12 +2072,18 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         container.tag_lower("background")
 
+        for child in container.winfo_children():
+            if isinstance(child, (DecoButton, RoundedWidget, RoundedProgress)):
+                child._draw_backdrop()
+
     def _create_canvas_label(
         self,
         parent,
         text=None,
         textvariable=None,
         font=None,
+        fill=None,
+        shadow_fill=None,
         **pack_options
     ):
         """
@@ -590,10 +2101,19 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             else (textvariable.get() if textvariable else "")
         )
 
-        label_font = font or ("Microsoft YaHei UI", 9)
+        label_font = font or FONT_UI
 
-        shadow_fill = "#000000" if ENABLE_BACKGROUND_IMAGE else "#FFFFFF"
-        text_fill = "#FFFFFF" if ENABLE_BACKGROUND_IMAGE else "#000000"
+        label_shadow = (
+            shadow_fill
+            if shadow_fill is not None
+            else (COLOR_BG if ENABLE_BACKGROUND_IMAGE else "#FFFFFF")
+        )
+
+        label_fill = (
+            fill
+            if fill is not None
+            else (COLOR_TEXT if ENABLE_BACKGROUND_IMAGE else "#000000")
+        )
 
         canvas.create_text(
             3,
@@ -601,7 +2121,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             text=label_text,
             font=label_font,
             anchor="nw",
-            fill=shadow_fill,
+            fill=label_shadow,
             tags="label_shadow"
         )
 
@@ -611,7 +2131,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             text=label_text,
             font=label_font,
             anchor="nw",
-            fill=text_fill,
+            fill=label_fill,
             tags="label_text"
         )
 
@@ -654,14 +2174,48 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             pady=12
         )
 
+        # Art Deco title band.
+        self._create_canvas_label(
+            main,
+            text="CIVILIZATION V  ·  模组解压器",
+            font=FONT_TITLE,
+            fill=COLOR_GOLD_LIGHT,
+            shadow_fill=COLOR_BG,
+            anchor="w",
+            padx=14,
+            pady=(14, 0)
+        )
+
+        self._create_canvas_label(
+            main,
+            text="SUPER POWER  ·  MOD ARCHIVE INSTALLER",
+            font=FONT_SUBTITLE,
+            fill=COLOR_GOLD,
+            shadow_fill=COLOR_BG,
+            anchor="w",
+            padx=14,
+            pady=(2, 0)
+        )
+
+        tk.Frame(
+            main,
+            bg=COLOR_GOLD,
+            height=2
+        ).pack(
+            fill="x",
+            padx=14,
+            pady=(8, 10)
+        )
+
         # Archive list.
         self._create_canvas_label(
             main,
             text="待处理压缩包（可拖拽压缩包到此列表）",
-            font=("Microsoft YaHei UI", 10, "bold"),
+            font=FONT_HEADER,
+            fill=COLOR_GOLD_LIGHT,
+            shadow_fill=COLOR_BG,
             anchor="w",
-            padx=14,
-            pady=(14, 0)
+            padx=14
         )
 
         list_frame = self._create_background_container(
@@ -672,16 +2226,26 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             pady=(6, 8)
         )
 
-        self.archive_list = tk.Listbox(
+        archive_field = RoundedWidget(
             list_frame,
-            selectmode="extended",
-            height=10,
-            font=("Microsoft YaHei UI", 9)
+            lambda canvas: tk.Listbox(
+                canvas,
+                selectmode="extended",
+                height=5,
+                font=FONT_UI,
+                bg=COLOR_FIELD,
+                fg=COLOR_TEXT,
+                selectbackground=COLOR_GOLD,
+                selectforeground=COLOR_BG,
+                highlightthickness=0,
+                bd=0,
+                relief="flat"
+            )
         )
+        self.archive_list = archive_field.widget
 
-        scrollbar = ttk.Scrollbar(
+        scrollbar = DecoScrollbar(
             list_frame,
-            orient="vertical",
             command=self.archive_list.yview
         )
 
@@ -692,7 +2256,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         self.archive_list.drop_target_register(DND_FILES)
         self.archive_list.dnd_bind("<<Drop>>", self.on_archive_drop)
 
-        self.archive_list.pack(
+        archive_field.pack(
             side="left",
             fill="both",
             expand=True
@@ -711,13 +2275,13 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             pady=(0, 12)
         )
 
-        ttk.Button(
+        DecoButton(
             buttons,
             text="添加压缩包",
             command=self.add_archives
         ).pack(side="left")
 
-        ttk.Button(
+        DecoButton(
             buttons,
             text="移除选中项",
             command=self.remove_selected
@@ -726,7 +2290,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             padx=8
         )
 
-        ttk.Button(
+        DecoButton(
             buttons,
             text="清空列表",
             command=self.clear_archives
@@ -736,7 +2300,9 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         self._create_canvas_label(
             main,
             text="输出目录",
-            font=("Microsoft YaHei UI", 10, "bold"),
+            font=FONT_HEADER,
+            fill=COLOR_GOLD_LIGHT,
+            shadow_fill=COLOR_BG,
             anchor="w",
             padx=14
         )
@@ -748,16 +2314,19 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             pady=(6, 12)
         )
 
-        ttk.Entry(
+        RoundedWidget(
             output_frame,
-            textvariable=self.output_var
+            lambda canvas: ttk.Entry(
+                canvas,
+                textvariable=self.output_var
+            )
         ).pack(
             side="left",
             fill="x",
             expand=True
         )
 
-        ttk.Button(
+        DecoButton(
             output_frame,
             text="浏览...",
             command=self.choose_output
@@ -766,7 +2335,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             padx=(8, 0)
         )
 
-        ttk.Button(
+        DecoButton(
             output_frame,
             text="检测",
             command=self.check_output_directory
@@ -776,9 +2345,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         )
 
         # Progress.
-        self.progress = ttk.Progressbar(
-            main,
-            mode="determinate"
+        self.progress = RoundedProgress(
+            main
         )
 
         self.progress.pack(
@@ -794,48 +2362,59 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             padx=14
         )
 
-        # Log area.
-        self.log = tk.Text(
-            main,
-            height=5,
-            wrap="word",
-            state="disabled",
-            font=("Microsoft YaHei UI", 9)
-        )
-
-        self.log.pack(
-            fill="both",
-            expand=True,
-            padx=14,
-            pady=(8, 12)
-        )
-
-        # Bottom action area.
+        # Bottom action area. Pack it before the expanding log so it always
+        # keeps its space, even when the window is close to its minimum size.
         bottom = self._create_background_container(
             main,
+            side="bottom",
             fill="x",
             padx=14,
             pady=(0, 14)
         )
 
-        self.install_button = tk.Button(
+        self.install_button = DecoButton(
             bottom,
             text="开始安装模组",
             command=self.start_install,
-            font=("Microsoft YaHei UI", 11, "bold"),
-            bg="#0078D4",
-            fg="white",
-            activebackground="#0063B1",
-            activeforeground="white",
-            relief="flat",
-            cursor="hand2",
-            padx=32,
+            primary=True,
+            font_size=14,
+            bold=True,
+            padx=28,
             pady=10
         )
 
         self.install_button.pack(
             side="right"
         )
+
+        # Log area.
+        log_field = RoundedWidget(
+            main,
+            lambda canvas: tk.Text(
+                canvas,
+                height=3,
+                wrap="word",
+                state="disabled",
+                font=FONT_UI,
+                bg=COLOR_FIELD,
+                fg=COLOR_TEXT,
+                insertbackground=COLOR_TEXT,
+                selectbackground=COLOR_GOLD,
+                selectforeground=COLOR_BG,
+                highlightthickness=0,
+                bd=0,
+                relief="flat"
+            )
+        )
+        self.log = log_field.widget
+
+        log_field.pack(
+            fill="both",
+            expand=True,
+            padx=14,
+            pady=(8, 12)
+        )
+
 
     # --------------------------------------------------------
     # UI helpers
@@ -913,6 +2492,12 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     event = message[2]
                     result = message[3]
 
+                    self.log_message(
+                        "[等待确认] 发现 "
+                        f"{len(conflicts)} 个冲突，"
+                        "请在弹出的窗口中处理。"
+                    )
+
                     dialog = ConflictDialog(
                         self,
                         conflicts
@@ -946,6 +2531,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     event.set()
 
                 elif action == "finish":
+
+                    self.progress.configure(value=100)
 
                     self.finish(
                         message[1],
@@ -1190,7 +2777,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         )
 
         self.progress.configure(
-            maximum=len(selected_archives),
+            maximum=100,
             value=0
         )
 
@@ -1239,8 +2826,15 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         dialog = tk.Toplevel(self)
         dialog.title(title)
+        dialog.configure(bg=COLOR_PANEL)
         dialog.resizable(False, False)
         dialog.transient(self)
+
+        apply_custom_titlebar(
+            dialog,
+            title,
+            close_command=dialog.destroy
+        )
 
         container = ttk.Frame(dialog, padding=20)
         container.pack(fill="both", expand=True)
@@ -1266,31 +2860,38 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             notice_frame = ttk.Frame(container)
             notice_frame.pack(fill="both", expand=True, pady=(12, 0))
 
-            notice_text = tk.Text(
+            notice_field = RoundedWidget(
                 notice_frame,
-                height=min(8, max(3, len(notices))),
-                width=58,
-                wrap="word",
-                borderwidth=0,
-                highlightthickness=0
+                lambda canvas: tk.Text(
+                    canvas,
+                    height=min(8, max(4, len(notices) + 1)),
+                    width=58,
+                    wrap="word",
+                    bg=COLOR_FIELD,
+                    fg=COLOR_TEXT,
+                    selectbackground=COLOR_GOLD,
+                    selectforeground=COLOR_BG,
+                    borderwidth=0,
+                    highlightthickness=0
+                )
             )
-            scrollbar = ttk.Scrollbar(
+            notice_text = notice_field.widget
+            scrollbar = DecoScrollbar(
                 notice_frame,
-                orient="vertical",
                 command=notice_text.yview
             )
             notice_text.configure(yscrollcommand=scrollbar.set)
 
-            notice_text.tag_configure("low", foreground="#B8860B")
-            notice_text.tag_configure("high", foreground="#1565C0")
-            notice_text.tag_configure("duplicate", foreground="#C00000")
-            notice_text.tag_configure("info", foreground="#555555")
+            notice_text.tag_configure("low", foreground=COLOR_GOLD_LIGHT)
+            notice_text.tag_configure("high", foreground="#7FB3D5")
+            notice_text.tag_configure("duplicate", foreground=COLOR_DANGER)
+            notice_text.tag_configure("info", foreground=COLOR_MUTED)
             notice_text.tag_configure(
                 "layout_header",
-                foreground="#333333",
-                font=("Microsoft YaHei UI", 9, "bold")
+                foreground=COLOR_GOLD,
+                font=FONT_HEADER
             )
-            notice_text.tag_configure("layout", foreground="#333333")
+            notice_text.tag_configure("layout", foreground=COLOR_TEXT)
 
             for severity, notice in notices:
                 tag = severity if severity in {
@@ -1299,7 +2900,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 notice_text.insert("end", notice + "\n", tag)
 
             notice_text.configure(state="disabled")
-            notice_text.pack(side="left", fill="both", expand=True)
+            notice_field.pack(side="left", fill="both", expand=True)
             scrollbar.pack(side="right", fill="y")
 
         buttons = ttk.Frame(container)
@@ -1311,7 +2912,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 dialog.destroy()
                 self.after_idle(retry_callback)
 
-            ttk.Button(
+            DecoButton(
                 buttons,
                 text="重试",
                 command=retry
@@ -1325,13 +2926,13 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 dialog.destroy()
                 self.open_output_directory(directory)
 
-            ttk.Button(
+            DecoButton(
                 buttons,
                 text="打开输出目录",
                 command=open_output
             ).pack(side="left")
 
-            ttk.Button(
+            DecoButton(
                 buttons,
                 text="忽略",
                 command=dialog.destroy
@@ -1339,21 +2940,19 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         else:
 
-            ttk.Button(
+            DecoButton(
                 buttons,
                 text="确定",
-                command=dialog.destroy
+                command=dialog.destroy,
+                primary=True
             ).pack(side="right")
 
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
-        dialog.update_idletasks()
-
-        x = self.winfo_rootx() + (self.winfo_width() - dialog.winfo_width()) // 2
-        y = self.winfo_rooty() + (self.winfo_height() - dialog.winfo_height()) // 2
-        dialog.geometry(f"+{max(0, x)}+{max(0, y)}")
+        center_window(dialog, self)
 
         dialog.lift()
         dialog.grab_set()
+        keep_modal_visible(dialog)
         dialog.focus_set()
         self.wait_window(dialog)
 
