@@ -1,0 +1,1249 @@
+# -*- coding: utf-8 -*-
+"""
+Business logic for the Civ5 Mod Archive Installer.
+
+This module has no Tkinter dependency. UI code talks to it through
+plain function calls and callbacks.
+"""
+
+import lzma
+import os
+import re
+import shutil
+import tempfile
+import threading
+import zipfile
+import xml.etree.ElementTree as ET
+
+from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from typing import Callable
+
+try:
+    import py7zr
+except ImportError:
+    py7zr = None
+
+try:
+    import pyzipper
+except ImportError:
+    pyzipper = None
+
+try:
+    import rarfile
+except ImportError:
+    rarfile = None
+
+try:
+    from send2trash import send2trash
+except ImportError:
+    send2trash = None
+
+from civ5_config import (
+    ARCHIVE_SUFFIXES,
+    TEXT_SUFFIXES,
+    MAX_NESTING_DEPTH,
+    ZIP_AES_COMPRESS_TYPE,
+)
+
+
+class ModInstallError(Exception):
+    pass
+
+
+class ArchivePasswordCancelled(Exception):
+    pass
+
+
+@dataclass
+class ModInfo:
+    mod_id: str
+    version: str
+
+
+@dataclass
+class PreparedMod:
+    archive: Path
+    folder_name: str
+    source_dir: Path
+    info: ModInfo
+
+
+@dataclass
+class Conflict:
+    path: Path
+    reason: str
+
+
+# ============================================================
+# Archive utilities
+# ============================================================
+
+def is_archive(path: Path) -> bool:
+    return path.suffix.lower() in ARCHIVE_SUFFIXES
+
+
+def safe_member_path(root: Path, member_name: str) -> Path:
+    """
+    Prevent archive path traversal.
+    """
+
+    normalized = member_name.replace("\\", "/")
+    pure = PurePosixPath(normalized)
+
+    if pure.is_absolute():
+        raise ModInstallError(
+            f"压缩包包含绝对路径：{member_name}"
+        )
+
+    if any(part == ".." for part in pure.parts):
+        raise ModInstallError(
+            f"压缩包包含不安全路径：{member_name}"
+        )
+
+    target = (root / Path(*pure.parts)).resolve()
+
+    try:
+        target.relative_to(root.resolve())
+    except ValueError:
+        raise ModInstallError(
+            f"压缩包包含越界路径：{member_name}"
+        )
+
+    return target
+
+
+def is_password_error(
+    exc: Exception,
+    encrypted: bool,
+    password_supplied: bool
+) -> bool:
+
+    if py7zr is not None:
+        if isinstance(exc, py7zr.PasswordRequired):
+            return True
+
+        if isinstance(
+            exc,
+            (
+                py7zr.exceptions.CrcError,
+                py7zr.exceptions.DecompressionError
+            )
+        ):
+            return encrypted
+
+        # 7z 使用 AES 而没有 MAC：密码错误时，解密出的数据通常会在
+        # LZMA 解码阶段表现为 LZMAError（例如 "Corrupt input data"），
+        # 而不是 py7zr 自己的异常类型。
+        if isinstance(exc, lzma.LZMAError):
+            return encrypted and password_supplied
+
+        if isinstance(exc, py7zr.Bad7zFile):
+            return encrypted and password_supplied
+
+        if isinstance(exc, TypeError):
+            return (
+                encrypted
+                and password_supplied
+                and "unknown field" in str(exc).casefold()
+            )
+
+    if rarfile is not None and isinstance(
+        exc,
+        (rarfile.PasswordRequired, rarfile.RarWrongPassword)
+    ):
+        return True
+
+    return (
+        encrypted
+        and isinstance(exc, RuntimeError)
+        and any(
+            phrase in str(exc).casefold()
+            for phrase in ("bad password", "wrong password", "password required")
+        )
+    )
+
+
+def extract_archive(
+    archive: Path,
+    destination: Path,
+    password_provider: Callable[[Path, str | None], str | None] | None = None
+):
+    """
+    Extract ZIP / 7Z / RAR.
+    """
+
+    suffix = archive.suffix.lower()
+    password = None
+    password_supplied = False
+    encrypted = False
+
+    while True:
+
+        if destination.exists():
+            shutil.rmtree(destination)
+
+        destination.mkdir(parents=True, exist_ok=True)
+
+        try:
+
+            if suffix == ".zip":
+
+                with zipfile.ZipFile(archive, "r") as zf:
+
+                    items = zf.infolist()
+
+                    # AES-encrypted members cannot be read by the standard
+                    # library zipfile; pyzipper is used for those archives.
+                    uses_aes = any(
+                        item.compress_type == ZIP_AES_COMPRESS_TYPE
+                        for item in items
+                    )
+
+                    encrypted = encrypted or any(
+                        item.flag_bits & 0x1 for item in items
+                    )
+
+                    for item in items:
+                        safe_member_path(destination, item.filename)
+
+                    if uses_aes and pyzipper is None:
+                        raise ModInstallError(
+                            "该 ZIP 使用 AES 加密，请先安装 pyzipper：\n\n"
+                            "pip install pyzipper"
+                        )
+
+                    if encrypted and not password_supplied:
+                        if password_provider is None:
+                            raise ModInstallError(
+                                f"压缩包需要密码：{archive.name}"
+                            )
+
+                        password = password_provider(archive, None)
+                        if password is None:
+                            raise ArchivePasswordCancelled()
+                        password_supplied = True
+                        continue
+
+                    if uses_aes:
+
+                        with pyzipper.AESZipFile(archive, "r") as azf:
+
+                            azf.extractall(
+                                destination,
+                                pwd=(
+                                    password.encode("utf-8")
+                                    if password_supplied else None
+                                )
+                            )
+
+                    else:
+
+                        zf.extractall(
+                            destination,
+                            pwd=(
+                                password.encode("utf-8")
+                                if password_supplied else None
+                            )
+                        )
+
+            elif suffix == ".7z":
+
+                if py7zr is None:
+                    raise ModInstallError(
+                        "缺少 py7zr，请执行：pip install py7zr"
+                    )
+
+                with py7zr.SevenZipFile(
+                    archive,
+                    mode="r",
+                    password=password if password_supplied else None
+                ) as zf:
+
+                    encrypted = encrypted or zf.needs_password()
+
+                    if encrypted and not password_supplied:
+                        if password_provider is None:
+                            raise ModInstallError(
+                                f"压缩包需要密码：{archive.name}"
+                            )
+
+                        password = password_provider(archive, None)
+                        if password is None:
+                            raise ArchivePasswordCancelled()
+                        password_supplied = True
+                        continue
+
+                    for name in zf.getnames():
+                        safe_member_path(destination, name)
+
+                    zf.extractall(path=destination)
+
+            elif suffix == ".rar":
+
+                if rarfile is None:
+                    raise ModInstallError(
+                        "缺少 rarfile，请执行：pip install rarfile"
+                    )
+
+                with rarfile.RarFile(archive) as rf:
+
+                    encrypted = encrypted or rf.needs_password()
+
+                    if encrypted and not password_supplied:
+                        if password_provider is None:
+                            raise ModInstallError(
+                                f"压缩包需要密码：{archive.name}"
+                            )
+
+                        password = password_provider(archive, None)
+                        if password is None:
+                            raise ArchivePasswordCancelled()
+                        password_supplied = True
+                        continue
+
+                    for item in rf.infolist():
+                        safe_member_path(destination, item.filename)
+
+                    rf.extractall(
+                        path=destination,
+                        pwd=password if password_supplied else None
+                    )
+
+            else:
+                raise ModInstallError(
+                    f"不支持的压缩格式：{suffix}"
+                )
+
+            return
+
+        except ArchivePasswordCancelled:
+            raise
+
+        except ModInstallError:
+            raise
+
+        except Exception as exc:
+
+            if is_password_error(exc, encrypted, password_supplied):
+
+                if password_provider is None:
+                    raise ModInstallError(
+                        f"压缩包需要密码：{archive.name}"
+                    ) from exc
+
+                encrypted = True
+                password = password_provider(
+                    archive,
+                    "密码错误，请重新输入。" if password_supplied else None
+                )
+
+                if password is None:
+                    raise ArchivePasswordCancelled()
+
+                password_supplied = True
+                continue
+
+            raise ModInstallError(
+                f"解压失败：{archive.name}\n{exc}"
+            ) from exc
+
+
+# ============================================================
+# Modinfo utilities
+# ============================================================
+
+def parse_modinfo(path: Path) -> ModInfo:
+    """
+    Parse:
+    <Mod id="..." version="...">
+    """
+
+    try:
+        root = ET.parse(path).getroot()
+
+    except Exception as exc:
+        raise ModInstallError(
+            f"无法解析 modinfo：{path.name}\n{exc}"
+        )
+
+    mod_element = None
+
+    if root.tag.split("}")[-1].lower() == "mod":
+        mod_element = root
+
+    else:
+
+        for element in root.iter():
+
+            if element.tag.split("}")[-1].lower() == "mod":
+                mod_element = element
+                break
+
+    if mod_element is None:
+        raise ModInstallError(
+            f"{path.name} 中没有 Mod 节点"
+        )
+
+    mod_id = mod_element.attrib.get("id", "").strip()
+
+    version = mod_element.attrib.get("version", "").strip()
+
+    if not mod_id or not version:
+        raise ModInstallError(
+            f"{path.name} 缺少 Mod ID 或 Version"
+        )
+
+    return ModInfo(
+        mod_id=mod_id,
+        version=version
+    )
+
+
+def find_modinfos(root: Path) -> list[Path]:
+
+    return sorted(
+        (
+            p for p in root.rglob("*")
+            if p.is_file() and p.suffix.lower() == ".modinfo"
+        ),
+        key=lambda p: (
+            len(p.relative_to(root).parts),
+            str(p).lower()
+        )
+    )
+
+
+# ============================================================
+# Nested archive utilities
+# ============================================================
+
+def is_plain_text_file(path: Path) -> bool:
+    """
+    Check extensionless files to ensure they are text.
+    """
+
+    try:
+
+        data = path.read_bytes()[:8192]
+
+        if b"\x00" in data:
+            return False
+
+        data.decode("utf-8-sig")
+
+        return True
+
+    except (UnicodeDecodeError, OSError):
+        return False
+
+
+def is_allowed_text_file(path: Path) -> bool:
+
+    suffix = path.suffix.lower()
+
+    if suffix in TEXT_SUFFIXES:
+        return True
+
+    if suffix == "":
+        return is_plain_text_file(path)
+
+    return False
+
+
+def inspect_archive_wrapper(
+    root: Path
+) -> tuple[bool, list[Path]]:
+    """
+    A nested archive wrapper is accepted only when its files
+    consist entirely of archives and allowed text files.
+    """
+
+    archives = []
+
+    for item in root.rglob("*"):
+
+        if item.is_dir():
+            continue
+
+        if is_archive(item):
+
+            archives.append(item)
+
+        elif is_allowed_text_file(item):
+
+            continue
+
+        else:
+
+            return False, []
+
+    return bool(archives), archives
+
+
+def locate_mods(
+    extracted_root: Path,
+    work_root: Path,
+    depth: int = 0,
+    password_provider: Callable[[Path, str | None], str | None] | None = None
+) -> list[tuple[Path, ModInfo]]:
+    """
+    Find independent mod roots. A mod root may not contain another
+    mod root, but sibling roots are returned together.
+    """
+
+    if depth > MAX_NESTING_DEPTH:
+
+        raise ModInstallError(
+            f"嵌套压缩包超过最大层数：{MAX_NESTING_DEPTH}"
+        )
+
+    modinfos = find_modinfos(extracted_root)
+
+    if modinfos:
+
+        modinfo_by_root = {}
+
+        for modinfo in modinfos:
+
+            mod_root = modinfo.parent.resolve()
+            modinfo_by_root.setdefault(mod_root, modinfo)
+
+        roots = sorted(
+            modinfo_by_root,
+            key=lambda path: (
+                len(path.relative_to(extracted_root.resolve()).parts),
+                str(path).casefold()
+            )
+        )
+
+        for index, mod_root in enumerate(roots):
+
+            if any(
+                mod_root in other_root.parents
+                for other_root in roots[index + 1:]
+            ):
+                raise ModInstallError(
+                    "模组目录中嵌套了另一个模组目录，无法安装。"
+                )
+
+        return [
+            (mod_root, parse_modinfo(modinfo_by_root[mod_root]))
+            for mod_root in roots
+        ]
+
+    # No modinfo: check nested archive wrapper.
+    is_wrapper, archives = inspect_archive_wrapper(extracted_root)
+
+    if not is_wrapper:
+
+        raise ModInstallError(
+            "解压结果中没有找到 .modinfo，"
+            "且目录不符合嵌套压缩包规则。"
+        )
+
+    successes = []
+    errors = []
+
+    for index, nested_archive in enumerate(archives):
+
+        nested_dir = (
+            work_root
+            / f"nested_{depth}_{index}"
+        )
+
+        try:
+
+            extract_archive(
+                nested_archive,
+                nested_dir,
+                password_provider
+            )
+
+            nested_mods = locate_mods(
+                nested_dir,
+                work_root,
+                depth + 1,
+                password_provider
+            )
+
+            successes.extend(nested_mods)
+
+        except ArchivePasswordCancelled:
+            raise
+
+        except Exception as exc:
+
+            errors.append(
+                f"{nested_archive.name}: {exc}"
+            )
+
+    if successes:
+        return successes
+
+    detail = "\n".join(errors[:5])
+
+    raise ModInstallError(
+        "嵌套压缩包中也没有找到有效模组。"
+        + (f"\n{detail}" if detail else "")
+    )
+
+
+# ============================================================
+# Preparation
+# ============================================================
+
+def prepare_archive(
+    archive: Path,
+    temp_root: Path,
+    password_provider: Callable[[Path, str | None], str | None] | None = None
+) -> list[PreparedMod]:
+
+    archive_folder_name = archive.stem.strip()
+
+    if not archive_folder_name:
+        raise ModInstallError(
+            "无法确定目标文件夹名称。"
+        )
+
+    extracted_dir = temp_root / "outer"
+
+    extract_archive(
+        archive,
+        extracted_dir,
+        password_provider
+    )
+
+    located_mods = locate_mods(
+        extracted_dir,
+        temp_root,
+        password_provider=password_provider
+    )
+
+    if len(located_mods) == 1:
+        folder_names = [archive_folder_name]
+    else:
+        folder_names = [
+            mod_dir.name.strip()
+            for mod_dir, _ in located_mods
+        ]
+
+    if any(not name for name in folder_names):
+        raise ModInstallError(
+            "无法确定模组目标文件夹名称。"
+        )
+
+    if len({name.casefold() for name in folder_names}) != len(folder_names):
+        raise ModInstallError(
+            "多个模组目录名称相同，无法确定安装位置。"
+        )
+
+    return [
+        PreparedMod(
+            archive=archive,
+            folder_name=folder_name,
+            source_dir=mod_dir,
+            info=info
+        )
+        for (mod_dir, info), folder_name in zip(located_mods, folder_names)
+    ]
+
+
+# ============================================================
+# Existing mod detection
+# ============================================================
+
+def scan_existing_mods(
+    output_dir: Path
+) -> list[tuple[Path, ModInfo]]:
+
+    results = []
+
+    if not output_dir.exists():
+        return results
+
+    for modinfo in find_modinfos(output_dir):
+
+        try:
+
+            info = parse_modinfo(modinfo)
+
+            results.append(
+                (modinfo.parent, info)
+            )
+
+        except ModInstallError:
+
+            continue
+
+    return results
+
+
+def version_sort_key(version: str) -> tuple[int, ...] | None:
+
+    match = re.fullmatch(r"[vV]?(\d+(?:\.\d+)*)", version.strip())
+
+    if match is None:
+        return None
+
+    parts = [int(part) for part in match.group(1).split(".")]
+
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+
+    return tuple(parts)
+
+
+def find_mod_version_warnings(
+    output_dir: Path,
+    current_versions: list[ModInfo] | None = None
+) -> list[tuple[str, str]]:
+
+    mods_by_dir: dict[Path, tuple[Path, ModInfo]] = {}
+
+    for mod_dir, info in scan_existing_mods(output_dir):
+
+        mods_by_dir.setdefault(
+            mod_dir.resolve(),
+            (mod_dir, info)
+        )
+
+    by_id: dict[str, list[tuple[Path, ModInfo]]] = {}
+    by_exact_version: dict[tuple[str, str], list[tuple[Path, ModInfo]]] = {}
+
+    for mod_dir, info in mods_by_dir.values():
+
+        mod_id = info.mod_id.casefold()
+        by_id.setdefault(mod_id, []).append((mod_dir, info))
+        by_exact_version.setdefault(
+            (mod_id, info.version),
+            []
+        ).append((mod_dir, info))
+
+    duplicate_warnings = find_duplicate_mod_warnings(
+        by_exact_version,
+        output_dir
+    )
+
+    if not current_versions:
+        return duplicate_warnings
+
+    current_by_id: dict[str, dict[str, ModInfo]] = {}
+
+    for info in current_versions:
+        current_by_id.setdefault(info.mod_id.casefold(), {})[info.version] = info
+
+    warnings: list[tuple[str, str]] = []
+
+    for mod_id, entries in sorted(by_id.items()):
+
+        current_mods = current_by_id.get(mod_id)
+
+        if not current_mods:
+            continue
+
+        for current in current_mods.values():
+
+            current_key = version_sort_key(current.version)
+            display_id = current.mod_id
+
+            if current_key is None:
+                warnings.append((
+                    "info",
+                    f"当前版本无法比较：Mod ID={display_id}，"
+                    f"Version {current.version}。"
+                ))
+                continue
+
+            for mod_dir, existing in entries:
+
+                if existing.version == current.version:
+                    continue
+
+                existing_key = version_sort_key(existing.version)
+                relative_dir = mod_dir.relative_to(output_dir).as_posix()
+
+                if existing_key is None:
+                    warnings.append((
+                        "info",
+                        f"无法比较版本：{relative_dir}（Mod ID={existing.mod_id}，"
+                        f"Version {existing.version}）。"
+                    ))
+                elif existing_key < current_key:
+                    warnings.append((
+                        "low",
+                        f"低版本：{relative_dir}（Mod ID={existing.mod_id}，"
+                        f"Version {existing.version}），建议删除低版本。"
+                    ))
+                elif existing_key > current_key:
+                    warnings.append((
+                        "high",
+                        f"发现更高版本：{relative_dir}（Mod ID={existing.mod_id}，"
+                        f"Version {existing.version}）。"
+                    ))
+
+    warnings.extend(duplicate_warnings)
+
+    return warnings
+
+
+def find_duplicate_mod_warnings(
+    by_exact_version: dict[tuple[str, str], list[tuple[Path, ModInfo]]],
+    output_dir: Path
+) -> list[tuple[str, str]]:
+
+    warnings = []
+
+    for (mod_id, version), entries in sorted(by_exact_version.items()):
+
+        if len(entries) < 2:
+            continue
+
+        folders = ", ".join(
+            sorted(
+                (mod_dir.relative_to(output_dir).as_posix()
+                 for mod_dir, _ in entries),
+                key=str.casefold
+            )
+        )
+        display_id = entries[0][1].mod_id
+        warnings.append((
+            "duplicate",
+            f"发现相同 ID 和版本的重复模组：Mod ID={display_id}，"
+            f"Version {version}（{folders}）。"
+        ))
+
+    return warnings
+
+
+def find_output_root_warnings(output_dir: Path) -> list[str]:
+
+    if not output_dir.exists():
+        return []
+
+    warnings = []
+
+    for item in sorted(output_dir.iterdir(), key=lambda path: path.name.casefold()):
+
+        if item.is_file():
+
+            warnings.append(
+                f"根目录存在散落文件：{item.name}。"
+            )
+
+        elif item.is_dir():
+
+            has_direct_modinfo = any(
+                child.is_file() and child.suffix.casefold() == ".modinfo"
+                for child in item.iterdir()
+            )
+
+            if not has_direct_modinfo:
+
+                warnings.append(
+                    f"文件夹 {item.name} 的下一层没有 .modinfo，"
+                    "可能导致游戏异常，请检查处理。"
+                )
+
+    return warnings
+
+
+def collect_output_directory_warnings(
+    output_dir: Path
+) -> tuple[list[tuple[str, str]], list[str]]:
+
+    return (
+        find_mod_version_warnings(
+            output_dir,
+            current_versions=None
+        ),
+        find_output_root_warnings(output_dir)
+    )
+
+
+def remove_sibling_cache(output_dir: Path) -> tuple[str, str | None]:
+
+    cache_dir = output_dir.parent / "cache"
+    manual_reminder = (
+        "请手动删除Mods同级的cache文件夹(如果存在)，保证模组正常加载"
+    )
+
+    if not cache_dir.is_dir() and not cache_dir.is_symlink():
+        return manual_reminder, None
+
+    try:
+        if cache_dir.is_symlink():
+            cache_dir.unlink()
+        else:
+            shutil.rmtree(cache_dir)
+    except OSError as exc:
+        return manual_reminder, str(exc)
+
+    return f"已经自动删除{cache_dir}", None
+
+
+def find_conflicts(
+    prepared: list[PreparedMod],
+    output_dir: Path
+) -> list[Conflict]:
+
+    conflicts = {}
+
+    existing = scan_existing_mods(output_dir)
+
+    # 1. Existing folder-name conflicts.
+    for mod in prepared:
+
+        target = output_dir / mod.folder_name
+
+        if target.exists():
+
+            key = str(target.resolve()).casefold()
+
+            conflicts[key] = Conflict(
+                target,
+                "目标文件夹名称已经存在"
+            )
+
+    # 2. Same Mod ID + Version conflicts.
+    for mod in prepared:
+
+        for existing_dir, existing_info in existing:
+
+            same_id = (
+                existing_info.mod_id.casefold()
+                == mod.info.mod_id.casefold()
+            )
+
+            same_version = (
+                existing_info.version == mod.info.version
+            )
+
+            if same_id and same_version:
+
+                key = str(existing_dir.resolve()).casefold()
+
+                conflicts[key] = Conflict(
+                    existing_dir,
+                    (
+                        "Mod ID 和 Version 均相同："
+                        f"{mod.info.mod_id} / "
+                        f"{mod.info.version}"
+                    )
+                )
+
+    return list(conflicts.values())
+
+
+def move_to_recycle_bin(path: Path):
+
+    if send2trash is None:
+
+        raise ModInstallError(
+            "缺少 Send2Trash，请执行：pip install Send2Trash"
+        )
+
+    if path.exists():
+
+        send2trash(str(path))
+
+
+
+def install_archives(
+    archives: list[Path],
+    output: Path,
+    post: Callable[..., None],
+    request_password: Callable[[Path, str | None], str | None]
+):
+
+    prepared = []
+
+    failures = []
+
+    batch_seen = set()
+
+    try:
+
+        with tempfile.TemporaryDirectory(
+            prefix="civ5_mod_installer_"
+        ) as temp:
+
+            temp_root = Path(temp)
+
+            # Step 1: Extract and validate all archives.
+            for index, archive in enumerate(
+                archives,
+                1
+            ):
+
+                post(
+                    "status",
+                    f"正在检查：{archive.name} "
+                    f"({index}/{len(archives)})"
+                )
+
+                try:
+
+                    item_temp = (
+                        temp_root
+                        / f"item_{index}"
+                    )
+
+                    item_temp.mkdir()
+
+                    mods = prepare_archive(
+                        archive,
+                        item_temp,
+                        request_password
+                    )
+
+                    # Avoid duplicate Mod ID + Version inside the current batch.
+                    for mod in mods:
+
+                        batch_key = (
+                            mod.info.mod_id.casefold(),
+                            mod.info.version
+                        )
+
+                        if batch_key in batch_seen:
+
+                            post(
+                                "log",
+                                (
+                                    f"[跳过重复项] {archive.name}："
+                                    f"Mod ID={mod.info.mod_id}, "
+                                    f"Version={mod.info.version}"
+                                )
+                            )
+
+                            continue
+
+                        batch_seen.add(batch_key)
+                        prepared.append(mod)
+
+                        post(
+                            "log",
+                            (
+                                f"[有效] {archive.name} -> "
+                                f"{mod.folder_name} "
+                                f"(ID={mod.info.mod_id}, "
+                                f"Version={mod.info.version})"
+                            )
+                        )
+
+                except ArchivePasswordCancelled:
+
+                    post(
+                        "finish",
+                        "用户取消了安装。",
+                        failures
+                    )
+
+                    return
+
+                except Exception as exc:
+
+                    failures.append(
+                        f"{archive.name}: {exc}"
+                    )
+
+                    post(
+                        "log",
+                        f"[跳过] {archive.name}: {exc}"
+                    )
+
+                post(
+                    "progress",
+                    index
+                )
+
+            # Step 2: Nothing valid.
+            if not prepared:
+
+                post(
+                    "finish",
+                    "没有找到可以安装的有效模组。",
+                    failures
+                )
+
+                return
+
+            # Step 3: Prepare output directory.
+            output.mkdir(
+                parents=True,
+                exist_ok=True
+            )
+
+            # Step 4: Find conflicts.
+            conflicts = find_conflicts(
+                prepared,
+                output
+            )
+
+            if any(
+                conflict.path.resolve() == output.resolve()
+                for conflict in conflicts
+            ):
+
+                raise ModInstallError(
+                    "模组冲突位于输出目录根目录，"
+                    "已阻止移动整个输出目录。"
+                )
+
+            if conflicts:
+
+                event = threading.Event()
+
+                decision = {
+                    "continue": False
+                }
+
+                post(
+                    "ask_conflicts",
+                    conflicts,
+                    event,
+                    decision
+                )
+
+                # Wait for user interaction.
+                event.wait()
+
+                if not decision["continue"]:
+
+                    post(
+                        "finish",
+                        "用户取消了安装。",
+                        failures
+                    )
+
+                    return
+
+                # Step 5: Move conflicting folders to recycle bin.
+                for conflict in conflicts:
+
+                    try:
+
+                        if conflict.path.exists():
+
+                            move_to_recycle_bin(
+                                conflict.path
+                            )
+
+                            post(
+                                "log",
+                                (
+                                    "[已移入回收站] "
+                                    f"{conflict.path}"
+                                )
+                            )
+
+                    except Exception as exc:
+
+                        raise ModInstallError(
+                            "无法将冲突目录移入回收站："
+                            f"{conflict.path}\n{exc}"
+                        )
+
+            # Step 6: Install.
+            installed = 0
+            installed_versions: list[ModInfo] = []
+
+            for mod in prepared:
+
+                target = (
+                    output
+                    / mod.folder_name
+                )
+
+                # Never overwrite an existing directory.
+                if target.exists():
+
+                    failures.append(
+                        f"{mod.archive.name}: "
+                        f"目标目录仍然存在，已跳过：{target}"
+                    )
+
+                    continue
+
+                # Recheck same ID + Version immediately
+                # before copying.
+                current = scan_existing_mods(
+                    output
+                )
+
+                duplicate = any(
+                    info.mod_id.casefold()
+                    == mod.info.mod_id.casefold()
+                    and info.version == mod.info.version
+                    for _, info in current
+                )
+
+                if duplicate:
+
+                    failures.append(
+                        f"{mod.archive.name}: "
+                        "输出目录中仍存在相同 Mod ID / Version，已跳过。"
+                    )
+
+                    continue
+
+                try:
+
+                    shutil.move(
+                        mod.source_dir,
+                        target
+                    )
+
+                    installed += 1
+                    installed_versions.append(mod.info)
+
+                    post(
+                        "log",
+                        f"[已安装] {target}"
+                    )
+
+                except Exception as exc:
+
+                    failures.append(
+                        f"{mod.archive.name}: 安装失败：{exc}"
+                    )
+
+            summary = (
+                f"处理完成：成功安装 {installed} 个模组。"
+            )
+
+            if installed:
+                cache_message, cache_error = remove_sibling_cache(output)
+                summary += f"\n{cache_message}"
+
+                if cache_error:
+                    post(
+                        "log",
+                        (
+                            "[缓存文件夹删除失败] "
+                            f"{output.parent / 'cache'}：{cache_error}"
+                        )
+                    )
+
+            version_warnings = find_mod_version_warnings(
+                output,
+                current_versions=installed_versions
+            )
+            root_warnings = find_output_root_warnings(output)
+
+            post(
+                "finish",
+                summary,
+                failures,
+                version_warnings,
+                root_warnings,
+                output
+            )
+
+    except Exception as exc:
+
+        post(
+            "finish",
+            f"处理过程中发生错误：{exc}",
+            failures
+        )
