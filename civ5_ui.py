@@ -1679,13 +1679,13 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         apply_custom_titlebar(
             self,
-            "Civ5 模组包解压器 v2.2 --By Qingyin3545",
+            "Civ5 模组包解压器 v2.4 --By Qingyin3545",
             resizable=True,
             min_size=(680, 560),
             close_command=self.destroy
         )
 
-        self.title("Civ5 模组包解压器 v2.2 --By Qingyin3545")
+        self.title("Civ5 模组包解压器 v2.4 --By Qingyin3545")
 
         self.geometry("760x640")
 
