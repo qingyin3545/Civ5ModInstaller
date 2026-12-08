@@ -1441,7 +1441,6 @@ class ArchivePasswordDialog(tk.Toplevel):
             container,
             lambda canvas: ttk.Entry(
                 canvas,
-                show="*",
                 width=48
             )
         )
