@@ -1827,6 +1827,10 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             lightcolor=[("focus", COLOR_FIELD), ("!focus", COLOR_FIELD)]
         )
 
+        # Shorter variant used by the output-directory field: same palette but
+        # less vertical padding, so the framed entry itself takes less height.
+        self.style.configure("Compact.TEntry", padding=(2, 0))
+
         # Slim, arrowless scrollbar in the same gold/dark palette as the
         # resize grip, instead of the bulky default Windows-looking one.
         self.style.layout(
@@ -2340,7 +2344,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             output_frame,
             lambda canvas: ttk.Entry(
                 canvas,
-                textvariable=self.output_var
+                textvariable=self.output_var,
+                style="Compact.TEntry"
             )
         ).pack(
             side="left",
