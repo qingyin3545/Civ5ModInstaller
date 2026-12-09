@@ -75,6 +75,14 @@ class PreparedMod:
     project_file: Path | None = None
 
 
+@dataclass(frozen=True)
+class ModDependency:
+    mod_id: str
+    name: str
+    min_version: str
+    max_version: str
+
+
 @dataclass
 class Conflict:
     path: Path
@@ -893,6 +901,125 @@ def scan_existing_mods(
     return results
 
 
+def parse_modinfo_dependencies(path: Path) -> list[ModDependency]:
+
+    try:
+        root = ET.parse(path).getroot()
+    except Exception:
+        return []
+
+    dependencies = []
+
+    for element in root.iter():
+
+        if element.tag.split("}")[-1].casefold() != "dependencies":
+            continue
+
+        for child in element:
+
+            if child.tag.split("}")[-1].casefold() != "mod":
+                continue
+
+            mod_id = child.attrib.get("id", "").strip()
+
+            if not mod_id:
+                continue
+
+            dependencies.append(
+                ModDependency(
+                    mod_id=mod_id,
+                    name=child.attrib.get("title", "").strip(),
+                    min_version=child.attrib.get("minversion", "").strip(),
+                    max_version=child.attrib.get("maxversion", "").strip()
+                )
+            )
+
+    return dependencies
+
+
+def _dependency_version_text(dependency: ModDependency) -> str:
+
+    if dependency.min_version and dependency.max_version:
+        return f"{dependency.min_version} - {dependency.max_version}"
+
+    return (
+        dependency.min_version
+        or dependency.max_version
+        or "任意版本"
+    )
+
+
+def find_missing_dependency_warnings(
+    output_dir: Path
+) -> list[tuple[str, str]]:
+
+    present_ids = {
+        info.mod_id.casefold()
+        for _, info in scan_existing_mods(output_dir)
+    }
+
+    missing: dict[
+        tuple[str, str, str, str],
+        dict[str, object]
+    ] = {}
+
+    for modinfo in find_modinfos(output_dir):
+
+        try:
+            source = modinfo.parent.relative_to(output_dir).as_posix()
+        except ValueError:
+            source = modinfo.parent.name
+
+        for dependency in parse_modinfo_dependencies(modinfo):
+
+            if dependency.mod_id.casefold() in present_ids:
+                continue
+
+            key = (
+                dependency.mod_id.casefold(),
+                dependency.name.casefold(),
+                dependency.min_version,
+                dependency.max_version
+            )
+
+            entry = missing.setdefault(key, {
+                "name": dependency.name,
+                "min_version": dependency.min_version,
+                "max_version": dependency.max_version,
+                "sources": set()
+            })
+            sources = entry["sources"]
+            assert isinstance(sources, set)
+            sources.add(source)
+
+    warnings = []
+
+    for key in sorted(missing):
+
+        entry = missing[key]
+        # Show the ID only when the dependency has no display name.
+        name = str(entry["name"] or key[0])
+        requirement = _dependency_version_text(
+            ModDependency(
+                mod_id=key[0],
+                name=name,
+                min_version=str(entry["min_version"]),
+                max_version=str(entry["max_version"])
+            )
+        )
+        sources = entry["sources"]
+        assert isinstance(sources, set)
+        source_text = "、".join(sorted(sources, key=str.casefold))
+
+        warnings.append((
+            "dependency",
+            f"缺少依赖模组：{name}（需要版本 {requirement}）。"
+            f"需求来源：{source_text}。"
+        ))
+
+    return warnings
+
+
 def version_sort_key(version: str) -> tuple[int, ...] | None:
 
     match = re.fullmatch(r"[vV]?(\d+(?:\.\d+)*)", version.strip())
@@ -910,7 +1037,8 @@ def version_sort_key(version: str) -> tuple[int, ...] | None:
 
 def find_mod_version_warnings(
     output_dir: Path,
-    current_versions: list[ModInfo] | None = None
+    current_versions: list[ModInfo] | None = None,
+    check_dependencies: bool = False
 ) -> list[tuple[str, str]]:
 
     mods_by_dir: dict[Path, tuple[Path, ModInfo]] = {}
@@ -939,8 +1067,15 @@ def find_mod_version_warnings(
         output_dir
     )
 
+    # Dependency checks are only meaningful after the install has completed,
+    # so pre-install directory scans leave this disabled.
+    dependency_warnings = (
+        find_missing_dependency_warnings(output_dir)
+        if check_dependencies else []
+    )
+
     if not current_versions:
-        return duplicate_warnings
+        return duplicate_warnings + dependency_warnings
 
     current_by_id: dict[str, dict[str, ModInfo]] = {}
 
@@ -997,6 +1132,7 @@ def find_mod_version_warnings(
                     ))
 
     warnings.extend(duplicate_warnings)
+    warnings.extend(dependency_warnings)
 
     return warnings
 
@@ -1500,7 +1636,8 @@ def install_archives(
 
             version_warnings = find_mod_version_warnings(
                 output,
-                current_versions=installed_versions
+                current_versions=installed_versions,
+                check_dependencies=True
             )
             root_warnings = find_output_root_warnings(output)
 

@@ -2885,6 +2885,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             notice_text.tag_configure("low", foreground=COLOR_GOLD_LIGHT)
             notice_text.tag_configure("high", foreground="#7FB3D5")
             notice_text.tag_configure("duplicate", foreground=COLOR_DANGER)
+            notice_text.tag_configure("dependency", foreground=COLOR_GOLD)
             notice_text.tag_configure("info", foreground=COLOR_MUTED)
             notice_text.tag_configure(
                 "layout_header",
@@ -2895,7 +2896,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
             for severity, notice in notices:
                 tag = severity if severity in {
-                    "low", "high", "duplicate", "info", "layout_header", "layout"
+                    "low", "high", "duplicate", "dependency", "info",
+                    "layout_header", "layout"
                 } else "info"
                 notice_text.insert("end", notice + "\n", tag)
 
