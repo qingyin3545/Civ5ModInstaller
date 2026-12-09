@@ -1882,7 +1882,8 @@ class ArchivePasswordDialog(tk.Toplevel):
             container,
             lambda canvas: ttk.Entry(
                 canvas,
-                width=48
+                width=48,
+                style="Compact.TEntry"
             )
         )
         self.password_entry = password_field.widget
