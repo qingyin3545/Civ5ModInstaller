@@ -14,7 +14,11 @@ class BuildResult:
 
 
 class Builder:
-    def build(self, input_proj_file_path: str, output_mods_dir_path: str) -> BuildResult:
+    def build(
+        self,
+        input_proj_file_path: str,
+        output_mods_dir_path: str,
+    ) -> BuildResult:
         input_proj_path = Path(input_proj_file_path)
         output_mods_dir = Path(output_mods_dir_path)
 
@@ -42,12 +46,22 @@ class Builder:
             src = project_dir / Path(*PurePosixPath(rel_posix).parts)
             dest = mod_dir / Path(*PurePosixPath(rel_posix).parts)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            will_copy = not dest.exists()
-            if not will_copy:
-                will_copy = src.stat().st_mtime_ns != dest.stat().st_mtime_ns
+            if src.resolve() == dest.resolve():
+                continue
 
-            if will_copy:
-                print(f"copying {src} to {dest}")
-                shutil.copy2(src, dest)
+            should_move = not dest.exists()
+            if not should_move:
+                try:
+                    should_move = (
+                        src.stat().st_mtime_ns != dest.stat().st_mtime_ns
+                    )
+                except OSError:
+                    should_move = True
+
+            if should_move:
+                # Files come from a temporary extraction and are only needed
+                # to build the mod, so move them instead of copying them.
+                print(f"moving {src} to {dest}")
+                shutil.move(str(src), str(dest))
 
         return BuildResult(mod_dir=mod_dir, modinfo_path=modinfo_path)

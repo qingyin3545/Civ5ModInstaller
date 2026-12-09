@@ -46,6 +46,9 @@ from civ5_config import (
     ZIP_AES_COMPRESS_TYPE,
 )
 
+from civ5_mod_builder import Builder
+from civ5_mod_builder.compiler import compile_civ5proj
+
 
 class ModInstallError(Exception):
     pass
@@ -59,6 +62,7 @@ class ArchivePasswordCancelled(Exception):
 class ModInfo:
     mod_id: str
     version: str
+    name: str = ""
 
 
 @dataclass
@@ -67,6 +71,8 @@ class PreparedMod:
     folder_name: str
     source_dir: Path
     info: ModInfo
+    generated: bool = False
+    project_file: Path | None = None
 
 
 @dataclass
@@ -538,6 +544,20 @@ def find_modinfos(root: Path) -> list[Path]:
     )
 
 
+def find_civ5proj_files(root: Path) -> list[Path]:
+
+    return sorted(
+        (
+            p for p in root.rglob("*")
+            if p.is_file() and p.suffix.lower() == ".civ5proj"
+        ),
+        key=lambda p: (
+            len(p.relative_to(root).parts),
+            str(p).lower()
+        )
+    )
+
+
 # ============================================================
 # Nested archive utilities
 # ============================================================
@@ -610,10 +630,14 @@ def locate_mods(
     work_root: Path,
     depth: int = 0,
     password_provider: Callable[[Path, str | None], str | None] | None = None
-) -> list[tuple[Path, ModInfo]]:
+) -> list[tuple[Path, ModInfo, bool, Path | None]]:
     """
     Find independent mod roots. A mod root may not contain another
     mod root, but sibling roots are returned together.
+
+    Each tuple is (root, info, generated, project_file). ``generated`` is
+    True for .civ5proj projects; ``project_file`` is kept so the mod can
+    be built later, after the user confirms any conflicts.
     """
 
     if depth > MAX_NESTING_DEPTH:
@@ -652,17 +676,61 @@ def locate_mods(
                 )
 
         return [
-            (mod_root, parse_modinfo(modinfo_by_root[mod_root]))
+            (mod_root, parse_modinfo(modinfo_by_root[mod_root]), False, None)
             for mod_root in roots
         ]
 
-    # No modinfo: check nested archive wrapper.
+    # No .modinfo: parse .civ5proj first. Building is deferred until the
+    # user has confirmed any conflicts.
+    projects = find_civ5proj_files(extracted_root)
+
+    if projects:
+
+        successes = []
+        errors = []
+
+        for project in projects:
+
+            try:
+
+                compiled = compile_civ5proj(
+                    project.read_bytes(),
+                    project_dir=None
+                )
+
+                info = ModInfo(
+                    mod_id=compiled.mod_id,
+                    version=compiled.mod_version,
+                    name=compiled.mod_name
+                )
+
+                successes.append(
+                    (project.parent.resolve(), info, True, project)
+                )
+
+            except Exception as exc:
+
+                errors.append(
+                    f"{project.name}: {exc}"
+                )
+
+        if successes:
+            return successes
+
+        detail = "\n".join(errors[:5])
+
+        raise ModInstallError(
+            "无法解析 .civ5proj 中的 Mod ID / ModVersion。"
+            + (f"\n{detail}" if detail else "")
+        )
+
+    # No modinfo or project: check nested archive wrapper.
     is_wrapper, archives = inspect_archive_wrapper(extracted_root)
 
     if not is_wrapper:
 
         raise ModInstallError(
-            "解压结果中没有找到 .modinfo，"
+            "解压结果中没有找到 .modinfo 或 .civ5proj，"
             "且目录不符合嵌套压缩包规则。"
         )
 
@@ -746,13 +814,24 @@ def prepare_archive(
         password_provider=password_provider
     )
 
-    if len(located_mods) == 1:
+    if (
+        len(located_mods) == 1
+        and not located_mods[0][2]
+    ):
         folder_names = [archive_folder_name]
     else:
-        folder_names = [
-            mod_dir.name.strip()
-            for mod_dir, _ in located_mods
-        ]
+        folder_names = []
+
+        for mod_dir, info, generated, _ in located_mods:
+
+            # Generated mods use the directory name the builder will create:
+            # "<mod name> (v <version>)" from the .civ5proj script.
+            if generated and info.name:
+                folder_names.append(
+                    f"{info.name} (v {info.version})"
+                )
+            else:
+                folder_names.append(mod_dir.name.strip())
 
     if any(not name for name in folder_names):
         raise ModInstallError(
@@ -764,15 +843,24 @@ def prepare_archive(
             "多个模组目录名称相同，无法确定安装位置。"
         )
 
-    return [
-        PreparedMod(
-            archive=archive,
-            folder_name=folder_name,
-            source_dir=mod_dir,
-            info=info
+    prepared = []
+
+    for (mod_dir, info, generated, project_file), folder_name in zip(
+        located_mods, folder_names
+    ):
+
+        prepared.append(
+            PreparedMod(
+                archive=archive,
+                folder_name=folder_name,
+                source_dir=mod_dir,
+                info=info,
+                generated=generated,
+                project_file=project_file
+            )
         )
-        for (mod_dir, info), folder_name in zip(located_mods, folder_names)
-    ]
+
+    return prepared
 
 
 # ============================================================
@@ -1301,7 +1389,7 @@ def install_archives(
             installed = 0
             installed_versions: list[ModInfo] = []
 
-            for mod in prepared:
+            for build_index, mod in enumerate(prepared, 1):
 
                 target = (
                     output
@@ -1340,10 +1428,42 @@ def install_archives(
 
                     continue
 
+                source_dir = mod.source_dir
+
+                if mod.generated and mod.project_file is not None:
+
+                    try:
+
+                        build_root = temp_root / f"build_{build_index}"
+
+                        result = Builder().build(
+                            str(mod.project_file),
+                            str(build_root)
+                        )
+
+                        source_dir = result.mod_dir
+
+                        post(
+                            "log",
+                            (
+                                f"[生成模组] {mod.archive.name}："
+                                "由 .civ5proj 生成 .modinfo，"
+                                "临时文件已用于生成。"
+                            )
+                        )
+
+                    except Exception as exc:
+
+                        failures.append(
+                            f"{mod.archive.name}: 生成模组失败：{exc}"
+                        )
+
+                        continue
+
                 try:
 
                     shutil.move(
-                        mod.source_dir,
+                        source_dir,
                         target
                     )
 

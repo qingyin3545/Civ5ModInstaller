@@ -13,6 +13,7 @@ class CompiledProject:
     xml_str: str
     file_list: list[str]
     mod_name: str
+    mod_id: str
     mod_version: str
 
 
@@ -296,5 +297,6 @@ def compile_civ5proj(
         xml_str=xml_str,
         file_list=file_list,
         mod_name=mod_name,
+        mod_id=mod_id,
         mod_version=mod_version,
     )
