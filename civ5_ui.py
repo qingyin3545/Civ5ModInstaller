@@ -51,6 +51,7 @@ except ImportError:
     send2trash = None
 
 from civ5_config import (
+    APP_VERSION,
     DEFAULT_OUTPUT_DIR,
     BACKGROUND_IMAGE,
     ENABLE_BACKGROUND_IMAGE,
@@ -1678,13 +1679,13 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         apply_custom_titlebar(
             self,
-            "Civ5 模组包解压器 v2.4 --By Qingyin3545",
+            f"Civ5 模组包解压器 {APP_VERSION} --By Qingyin3545",
             resizable=True,
             min_size=(680, 560),
             close_command=self.destroy
         )
 
-        self.title("Civ5 模组包解压器 v2.4 --By Qingyin3545")
+        self.title(f"Civ5 模组包解压器 {APP_VERSION} --By Qingyin3545")
 
         self.geometry("760x640")
 
