@@ -1053,6 +1053,60 @@ def keep_modal_visible(dialog, interval=120):
     dialog.after(interval, check)
 
 
+def _make_title_button_image(kind, bg, fg, width=46, height=35):
+    """Render a title-bar glyph with soft, rounded strokes."""
+    if Image is None:
+        return None
+
+    scale = 3
+    image = Image.new(
+        "RGBA", (width * scale, height * scale), (0, 0, 0, 0)
+    )
+    draw = ImageDraw.Draw(image)
+
+    if bg is not None:
+        draw.rectangle(
+            (0, 0, width * scale - 1, height * scale - 1), fill=bg
+        )
+
+    cx = width * scale // 2
+    cy = height * scale // 2
+    r = 5 * scale
+    stroke = 2 * scale
+
+    if kind == "min":
+        # A filled rounded rectangle gives clean rounded ends without the
+        # tiny dots that separately drawn end caps leave after downscaling.
+        draw.rounded_rectangle(
+            (cx - r, cy - stroke // 2, cx + r, cy + stroke // 2),
+            radius=stroke // 2, fill=fg
+        )
+    elif kind == "max":
+        draw.rounded_rectangle(
+            (cx - r, cy - r, cx + r, cy + r),
+            radius=2 * scale, outline=fg, width=stroke
+        )
+    elif kind == "restore":
+        offset = 2 * scale
+        draw.rounded_rectangle(
+            (cx - r - offset, cy - r - offset,
+             cx + r - offset, cy + r - offset),
+            radius=2 * scale, outline=fg, width=stroke
+        )
+        draw.rounded_rectangle(
+            (cx - r + offset, cy - r + offset,
+             cx + r + offset, cy + r + offset),
+            radius=2 * scale, outline=fg, width=stroke
+        )
+    elif kind == "close":
+        d = r * 7 // 10
+        draw.line((cx - d, cy - d, cx + d, cy + d), fill=fg, width=stroke)
+        draw.line((cx + d, cy - d, cx - d, cy + d), fill=fg, width=stroke)
+
+    image = image.resize((width, height), Image.Resampling.LANCZOS)
+    return ImageTk.PhotoImage(image)
+
+
 def _minimize_window(window):
     """Minimize a borderless window without hitting Tk's override-redirect guard."""
     hwnd = _windows_window_handle(window)
@@ -1207,43 +1261,76 @@ def apply_custom_titlebar(
     )
 
     def make_title_button(text, command):
-        """Title bar button with explicit normal / hover / pressed states."""
+        """Title bar button with soft glyphs and a wide hover area."""
 
-        button = tk.Button(
-            bar,
-            text=text,
-            command=command,
-            bg=COLOR_PANEL,
-            fg=COLOR_GOLD,
-            activebackground=COLOR_PANEL,
-            activeforeground=COLOR_BG,
-            bd=0,
-            relief="flat",
-            width=3,
-            cursor="hand2",
-            font=FONT_UI
-        )
+        glyph = {"−": "min", "□": "max", "×": "close"}.get(text, "close")
+        images = None
+        if Image is not None:
+            images = {
+                "normal": _make_title_button_image(glyph, None, COLOR_GOLD),
+                "hover": _make_title_button_image(glyph, COLOR_GOLD, COLOR_BG),
+                "pressed": _make_title_button_image(
+                    glyph, COLOR_GOLD_PRESSED, COLOR_BG
+                )
+            }
 
         state = {"hovered": False, "pressed": False}
 
-        def apply_colors(bg, fg):
-            # Set both normal and active colors: relying only on Tk's
-            # activebackground does not reliably fire for borderless windows.
-            button.configure(
-                bg=bg,
-                fg=fg,
-                activebackground=bg,
-                activeforeground=fg
+        if images is None:
+            # Fallback when PIL is unavailable: keep the original text button.
+            button = tk.Button(
+                bar,
+                text=text,
+                command=command,
+                bg=COLOR_PANEL,
+                fg=COLOR_GOLD,
+                activebackground=COLOR_PANEL,
+                activeforeground=COLOR_BG,
+                bd=0,
+                relief="flat",
+                width=3,
+                cursor="hand2",
+                font=FONT_UI
             )
 
-        def show_normal():
-            apply_colors(COLOR_PANEL, COLOR_GOLD)
+            def apply_colors(bg, fg):
+                button.configure(
+                    bg=bg,
+                    fg=fg,
+                    activebackground=bg,
+                    activeforeground=fg
+                )
 
-        def show_hover():
-            apply_colors(COLOR_GOLD, COLOR_BG)
+            def show_normal():
+                apply_colors(COLOR_PANEL, COLOR_GOLD)
 
-        def show_pressed():
-            apply_colors(COLOR_GOLD_PRESSED, COLOR_BG)
+            def show_hover():
+                apply_colors(COLOR_GOLD, COLOR_BG)
+
+            def show_pressed():
+                apply_colors(COLOR_GOLD_PRESSED, COLOR_BG)
+        else:
+            button = tk.Canvas(
+                bar,
+                width=46,
+                height=35,
+                bg=COLOR_PANEL,
+                highlightthickness=0,
+                bd=0,
+                cursor="hand2"
+            )
+            item = button.create_image(
+                0, 0, image=images["normal"], anchor="nw"
+            )
+
+            def show_normal():
+                button.itemconfigure(item, image=images["normal"])
+
+            def show_hover():
+                button.itemconfigure(item, image=images["hover"])
+
+            def show_pressed():
+                button.itemconfigure(item, image=images["pressed"])
 
         def on_enter(_event):
             state["hovered"] = True
@@ -1262,11 +1349,14 @@ def apply_custom_titlebar(
         def on_release(_event):
             if not button.winfo_exists():
                 return
+            was_pressed = state["pressed"]
             state["pressed"] = False
             if state["hovered"]:
                 show_hover()
             else:
                 show_normal()
+            if was_pressed and images is not None:
+                command()
 
         button.bind("<Enter>", on_enter)
         button.bind("<Leave>", on_leave)
