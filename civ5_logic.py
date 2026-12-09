@@ -49,6 +49,8 @@ from civ5_config import (
 from civ5_mod_builder import Builder
 from civ5_mod_builder.compiler import compile_civ5proj
 
+from civ5_i18n import Text, t
+
 
 class ModInstallError(Exception):
     pass
@@ -107,12 +109,12 @@ def safe_member_path(root: Path, member_name: str) -> Path:
 
     if pure.is_absolute():
         raise ModInstallError(
-            f"压缩包包含绝对路径：{member_name}"
+            t(Text.ERR_ABSOLUTE_PATH, name=member_name)
         )
 
     if any(part == ".." for part in pure.parts):
         raise ModInstallError(
-            f"压缩包包含不安全路径：{member_name}"
+            t(Text.ERR_UNSAFE_PATH, name=member_name)
         )
 
     target = (root / Path(*pure.parts)).resolve()
@@ -121,7 +123,7 @@ def safe_member_path(root: Path, member_name: str) -> Path:
         target.relative_to(root.resolve())
     except ValueError:
         raise ModInstallError(
-            f"压缩包包含越界路径：{member_name}"
+            t(Text.ERR_OUT_OF_BOUNDS, name=member_name)
         )
 
     return target
@@ -280,14 +282,13 @@ def extract_archive(
 
                     if uses_aes and pyzipper is None:
                         raise ModInstallError(
-                            "该 ZIP 使用 AES 加密，请先安装 pyzipper：\n\n"
-                            "pip install pyzipper"
+                            t(Text.ERR_AES_PYZIPPER, cmd="pip install pyzipper")
                         )
 
                     if encrypted and not password_supplied:
                         if password_provider is None:
                             raise ModInstallError(
-                                f"压缩包需要密码：{archive.name}"
+                                t(Text.ERR_PASSWORD_PROMPT, archive=archive.name)
                             )
 
                         password = password_provider(archive, None)
@@ -345,7 +346,7 @@ def extract_archive(
 
                 if py7zr is None:
                     raise ModInstallError(
-                        "缺少 py7zr，请执行：pip install py7zr"
+                        t(Text.ERR_PY7ZR_MISSING)
                     )
 
                 with py7zr.SevenZipFile(
@@ -359,7 +360,7 @@ def extract_archive(
                     if encrypted and not password_supplied:
                         if password_provider is None:
                             raise ModInstallError(
-                                f"压缩包需要密码：{archive.name}"
+                                t(Text.ERR_PASSWORD_PROMPT, archive=archive.name)
                             )
 
                         password = password_provider(archive, None)
@@ -395,7 +396,7 @@ def extract_archive(
 
                 if rarfile is None:
                     raise ModInstallError(
-                        "缺少 rarfile，请执行：pip install rarfile"
+                        t(Text.ERR_RARFILE_MISSING)
                     )
 
                 with rarfile.RarFile(archive) as rf:
@@ -405,7 +406,7 @@ def extract_archive(
                     if encrypted and not password_supplied:
                         if password_provider is None:
                             raise ModInstallError(
-                                f"压缩包需要密码：{archive.name}"
+                                t(Text.ERR_PASSWORD_PROMPT, archive=archive.name)
                             )
 
                         password = password_provider(archive, None)
@@ -450,7 +451,7 @@ def extract_archive(
 
             else:
                 raise ModInstallError(
-                    f"不支持的压缩格式：{suffix}"
+                    t(Text.ERR_UNSUPPORTED_FORMAT, suffix=suffix)
                 )
 
             return
@@ -467,13 +468,13 @@ def extract_archive(
 
                 if password_provider is None:
                     raise ModInstallError(
-                        f"压缩包需要密码：{archive.name}"
+                        t(Text.ERR_PASSWORD_PROMPT, archive=archive.name)
                     ) from exc
 
                 encrypted = True
                 password = password_provider(
                     archive,
-                    "密码错误，请重新输入。" if password_supplied else None
+                    t(Text.ERR_WRONG_PASSWORD) if password_supplied else None
                 )
 
                 if password is None:
@@ -483,7 +484,7 @@ def extract_archive(
                 continue
 
             raise ModInstallError(
-                f"解压失败：{archive.name}\n{exc}"
+                t(Text.ERR_EXTRACT_FAILED, archive=archive.name, exc=exc)
             ) from exc
 
 
@@ -502,7 +503,7 @@ def parse_modinfo(path: Path) -> ModInfo:
 
     except Exception as exc:
         raise ModInstallError(
-            f"无法解析 modinfo：{path.name}\n{exc}"
+            t(Text.ERR_PARSE_MODINFO, name=path.name, exc=exc)
         )
 
     mod_element = None
@@ -520,7 +521,7 @@ def parse_modinfo(path: Path) -> ModInfo:
 
     if mod_element is None:
         raise ModInstallError(
-            f"{path.name} 中没有 Mod 节点"
+            t(Text.ERR_NO_MOD_NODE, name=path.name)
         )
 
     mod_id = mod_element.attrib.get("id", "").strip()
@@ -529,7 +530,7 @@ def parse_modinfo(path: Path) -> ModInfo:
 
     if not mod_id or not version:
         raise ModInstallError(
-            f"{path.name} 缺少 Mod ID 或 Version"
+            t(Text.ERR_MISSING_ID_VERSION, name=path.name)
         )
 
     return ModInfo(
@@ -651,7 +652,7 @@ def locate_mods(
     if depth > MAX_NESTING_DEPTH:
 
         raise ModInstallError(
-            f"嵌套压缩包超过最大层数：{MAX_NESTING_DEPTH}"
+            t(Text.ERR_NESTING_DEPTH, depth=MAX_NESTING_DEPTH)
         )
 
     modinfos = find_modinfos(extracted_root)
@@ -680,7 +681,7 @@ def locate_mods(
                 for other_root in roots[index + 1:]
             ):
                 raise ModInstallError(
-                    "模组目录中嵌套了另一个模组目录，无法安装。"
+                    t(Text.ERR_NESTED_MOD)
                 )
 
         return [
@@ -728,8 +729,7 @@ def locate_mods(
         detail = "\n".join(errors[:5])
 
         raise ModInstallError(
-            "无法解析 .civ5proj 中的 Mod ID / ModVersion。"
-            + (f"\n{detail}" if detail else "")
+            t(Text.ERR_CIV5PROJ_PARSE) + (f"\n{detail}" if detail else "")
         )
 
     # No modinfo or project: check nested archive wrapper.
@@ -738,8 +738,7 @@ def locate_mods(
     if not is_wrapper:
 
         raise ModInstallError(
-            "解压结果中没有找到 .modinfo 或 .civ5proj，"
-            "且目录不符合嵌套压缩包规则。"
+            t(Text.ERR_NO_MODINFO_PROJ)
         )
 
     successes = []
@@ -784,8 +783,7 @@ def locate_mods(
     detail = "\n".join(errors[:5])
 
     raise ModInstallError(
-        "嵌套压缩包中也没有找到有效模组。"
-        + (f"\n{detail}" if detail else "")
+        t(Text.ERR_NESTED_NO_MOD) + (f"\n{detail}" if detail else "")
     )
 
 
@@ -804,7 +802,7 @@ def prepare_archive(
 
     if not archive_folder_name:
         raise ModInstallError(
-            "无法确定目标文件夹名称。"
+            t(Text.ERR_NO_FOLDER_NAME)
         )
 
     extracted_dir = temp_root / "outer"
@@ -843,12 +841,12 @@ def prepare_archive(
 
     if any(not name for name in folder_names):
         raise ModInstallError(
-            "无法确定模组目标文件夹名称。"
+            t(Text.ERR_NO_TARGET_FOLDER)
         )
 
     if len({name.casefold() for name in folder_names}) != len(folder_names):
         raise ModInstallError(
-            "多个模组目录名称相同，无法确定安装位置。"
+            t(Text.ERR_MULTIPLE_NAMES)
         )
 
     prepared = []
@@ -945,7 +943,7 @@ def _dependency_version_text(dependency: ModDependency) -> str:
     return (
         dependency.min_version
         or dependency.max_version
-        or "任意版本"
+        or t(Text.ANY_VERSION)
     )
 
 
@@ -1013,8 +1011,8 @@ def find_missing_dependency_warnings(
 
         warnings.append((
             "dependency",
-            f"缺少依赖模组：{name}（需要版本 {requirement}）。"
-            f"需求来源：{source_text}。"
+            t(Text.DEP_MISSING, name=name, requirement=requirement)
+            + t(Text.DEP_SOURCE, source=source_text)
         ))
 
     return warnings
@@ -1099,8 +1097,7 @@ def find_mod_version_warnings(
             if current_key is None:
                 warnings.append((
                     "info",
-                    f"当前版本无法比较：Mod ID={display_id}，"
-                    f"Version {current.version}。"
+                    t(Text.VERSION_UNCOMPARABLE, mod_id=display_id, version=current.version)
                 ))
                 continue
 
@@ -1115,20 +1112,17 @@ def find_mod_version_warnings(
                 if existing_key is None:
                     warnings.append((
                         "info",
-                        f"无法比较版本：{relative_dir}（Mod ID={existing.mod_id}，"
-                        f"Version {existing.version}）。"
+                        t(Text.VERSION_CANNOT_COMPARE, relative=relative_dir, mod_id=existing.mod_id, version=existing.version)
                     ))
                 elif existing_key < current_key:
                     warnings.append((
                         "low",
-                        f"低版本：{relative_dir}（Mod ID={existing.mod_id}，"
-                        f"Version {existing.version}），建议删除低版本。"
+                        t(Text.VERSION_LOW, relative=relative_dir, mod_id=existing.mod_id, version=existing.version)
                     ))
                 elif existing_key > current_key:
                     warnings.append((
                         "high",
-                        f"发现更高版本：{relative_dir}（Mod ID={existing.mod_id}，"
-                        f"Version {existing.version}）。"
+                        t(Text.VERSION_HIGH, relative=relative_dir, mod_id=existing.mod_id, version=existing.version)
                     ))
 
     warnings.extend(duplicate_warnings)
@@ -1159,8 +1153,7 @@ def find_duplicate_mod_warnings(
         display_id = entries[0][1].mod_id
         warnings.append((
             "duplicate",
-            f"发现相同 ID 和版本的重复模组：Mod ID={display_id}，"
-            f"Version {version}（{folders}）。"
+            t(Text.DUPLICATE, mod_id=display_id, version=version) + f"（{folders}）"
         ))
 
     return warnings
@@ -1178,7 +1171,7 @@ def find_output_root_warnings(output_dir: Path) -> list[str]:
         if item.is_file():
 
             warnings.append(
-                f"根目录存在散落文件：{item.name}。"
+                t(Text.ROOT_LOOSE_FILE, name=item.name)
             )
 
         elif item.is_dir():
@@ -1191,8 +1184,7 @@ def find_output_root_warnings(output_dir: Path) -> list[str]:
             if not has_direct_modinfo:
 
                 warnings.append(
-                    f"文件夹 {item.name} 的下一层没有 .modinfo，"
-                    "可能导致游戏异常，请检查处理。"
+                    t(Text.ROOT_SUBDIR_NO_MODINFO, name=item.name)
                 )
 
     return warnings
@@ -1215,7 +1207,7 @@ def remove_sibling_cache(output_dir: Path) -> tuple[str, str | None]:
 
     cache_dir = output_dir.parent / "cache"
     manual_reminder = (
-        "请手动删除Mods同级的cache文件夹(如果存在)，保证模组正常加载"
+        t(Text.CACHE_MANUAL_DELETE)
     )
 
     if not cache_dir.is_dir() and not cache_dir.is_symlink():
@@ -1229,7 +1221,7 @@ def remove_sibling_cache(output_dir: Path) -> tuple[str, str | None]:
     except OSError as exc:
         return manual_reminder, str(exc)
 
-    return f"已经自动删除{cache_dir}", None
+    return t(Text.CACHE_DELETED, cache=cache_dir), None
 
 
 def find_conflicts(
@@ -1252,7 +1244,7 @@ def find_conflicts(
 
             conflicts[key] = Conflict(
                 target,
-                "目标文件夹名称已经存在"
+                t(Text.CONFLICT_EXISTS)
             )
 
     # 2. Same Mod ID + Version conflicts.
@@ -1276,9 +1268,9 @@ def find_conflicts(
                 conflicts[key] = Conflict(
                     existing_dir,
                     (
-                        "Mod ID 和 Version 均相同："
-                        f"{mod.info.mod_id} / "
-                        f"{mod.info.version}"
+                        t(Text.CONFLICT_SAME_ID)
+                        + f"{mod.info.mod_id} / "
+                        + f"{mod.info.version}"
                     )
                 )
 
@@ -1290,7 +1282,7 @@ def move_to_recycle_bin(path: Path):
     if send2trash is None:
 
         raise ModInstallError(
-            "缺少 Send2Trash，请执行：pip install Send2Trash"
+            t(Text.SEND2TRASH_MISSING)
         )
 
     if path.exists():
@@ -1357,8 +1349,7 @@ def install_archives(
 
                 post(
                     "status",
-                    f"正在检查：{archive.name} "
-                    f"({index}/{len(archives)})"
+                    t(Text.STATUS_CHECKING_ARCHIVE, archive=archive.name, index=index, total=len(archives))
                 )
 
                 try:
@@ -1390,9 +1381,7 @@ def install_archives(
                             post(
                                 "log",
                                 (
-                                    f"[跳过重复项] {archive.name}："
-                                    f"Mod ID={mod.info.mod_id}, "
-                                    f"Version={mod.info.version}"
+                                    t(Text.LOG_SKIP_DUP, archive=archive.name, reason=f"Mod ID={mod.info.mod_id}, Version={mod.info.version}")
                                 )
                             )
 
@@ -1404,10 +1393,7 @@ def install_archives(
                         post(
                             "log",
                             (
-                                f"[有效] {archive.name} -> "
-                                f"{mod.folder_name} "
-                                f"(ID={mod.info.mod_id}, "
-                                f"Version={mod.info.version})"
+                                t(Text.LOG_VALID, archive=archive.name, detail=f"{mod.folder_name} (ID={mod.info.mod_id}, Version={mod.info.version})")
                             )
                         )
 
@@ -1415,7 +1401,7 @@ def install_archives(
 
                     post(
                         "finish",
-                        "用户取消了安装。",
+                        t(Text.LOG_CANCELLED),
                         failures
                     )
 
@@ -1429,7 +1415,7 @@ def install_archives(
 
                     post(
                         "log",
-                        f"[跳过] {archive.name}: {exc}"
+                        t(Text.LOG_SKIP, archive=archive.name, exc=exc)
                     )
 
                 report_progress(100 * index // archive_count)
@@ -1439,7 +1425,7 @@ def install_archives(
 
                 post(
                     "finish",
-                    "没有找到可以安装的有效模组。",
+                    t(Text.LOG_NO_VALID_MODS),
                     failures
                 )
 
@@ -1463,8 +1449,7 @@ def install_archives(
             ):
 
                 raise ModInstallError(
-                    "模组冲突位于输出目录根目录，"
-                    "已阻止移动整个输出目录。"
+                    t(Text.LOG_CONFLICT_ROOT_BLOCK)
                 )
 
             if conflicts:
@@ -1489,7 +1474,7 @@ def install_archives(
 
                     post(
                         "finish",
-                        "用户取消了安装。",
+                        t(Text.LOG_CANCELLED),
                         failures
                     )
 
@@ -1509,16 +1494,14 @@ def install_archives(
                             post(
                                 "log",
                                 (
-                                    "[已移入回收站] "
-                                    f"{conflict.path}"
+                                    t(Text.LOG_TRASHED) + f"{conflict.path}"
                                 )
                             )
 
                     except Exception as exc:
 
                         raise ModInstallError(
-                            "无法将冲突目录移入回收站："
-                            f"{conflict.path}\n{exc}"
+                            t(Text.LOG_TRASH_FAIL) + f"{conflict.path}\n{exc}"
                         )
 
             # Step 6: Install.
@@ -1537,7 +1520,7 @@ def install_archives(
 
                     failures.append(
                         f"{mod.archive.name}: "
-                        f"目标目录仍然存在，已跳过：{target}"
+                        + t(Text.LOG_TARGET_EXISTS, target=target)
                     )
 
                     continue
@@ -1559,7 +1542,7 @@ def install_archives(
 
                     failures.append(
                         f"{mod.archive.name}: "
-                        "输出目录中仍存在相同 Mod ID / Version，已跳过。"
+                        + t(Text.LOG_SKIP_SAME)
                     )
 
                     continue
@@ -1582,16 +1565,14 @@ def install_archives(
                         post(
                             "log",
                             (
-                                f"[生成模组] {mod.archive.name}："
-                                "由 .civ5proj 生成 .modinfo，"
-                                "临时文件已用于生成。"
+                                t(Text.LOG_GENERATED, archive=mod.archive.name)
                             )
                         )
 
                     except Exception as exc:
 
                         failures.append(
-                            f"{mod.archive.name}: 生成模组失败：{exc}"
+                            t(Text.LOG_GENERATE_FAIL, archive=mod.archive.name, exc=exc)
                         )
 
                         continue
@@ -1608,17 +1589,17 @@ def install_archives(
 
                     post(
                         "log",
-                        f"[已安装] {target}"
+                        t(Text.LOG_INSTALLED, target=target)
                     )
 
                 except Exception as exc:
 
                     failures.append(
-                        f"{mod.archive.name}: 安装失败：{exc}"
+                        t(Text.LOG_INSTALL_FAIL, archive=mod.archive.name, exc=exc)
                     )
 
             summary = (
-                f"处理完成：成功安装 {installed} 个模组。"
+                t(Text.SUMMARY_INSTALLED, count=installed)
             )
 
             if installed:
@@ -1629,8 +1610,7 @@ def install_archives(
                     post(
                         "log",
                         (
-                            "[缓存文件夹删除失败] "
-                            f"{output.parent / 'cache'}：{cache_error}"
+                            t(Text.LOG_CACHE_FAIL) + f"{output.parent / 'cache'}: {cache_error}"
                         )
                     )
 
@@ -1654,6 +1634,6 @@ def install_archives(
 
         post(
             "finish",
-            f"处理过程中发生错误：{exc}",
+            t(Text.ERR_PROCESSING, exc=exc),
             failures
         )

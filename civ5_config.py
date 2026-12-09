@@ -8,6 +8,10 @@ from pathlib import Path
 
 APP_VERSION = "v2.5"
 
+# Default UI language: "zh" (Chinese) or "en" (English).
+# The choice is not persisted; this value is used on every launch.
+DEFAULT_LANGUAGE = "zh"
+
 USER_HOME = Path.home()
 
 CIV5_DIR = (

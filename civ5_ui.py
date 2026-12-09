@@ -4,6 +4,7 @@ Tkinter user interface for the Civ5 Mod Archive Installer.
 """
 
 import ctypes
+import math
 import lzma
 import os
 import re
@@ -69,6 +70,27 @@ from civ5_config import (
     FONT_TITLE,
     FONT_SUBTITLE,
 )
+
+from civ5_i18n import Language, Text, get_language, set_language, t
+
+
+_I18N_REFRESHERS: list[Callable[[], None]] = []
+
+
+def register_i18n_refresh(callback: Callable[[], None]) -> None:
+    """Register a callable that reapplies translated text to a widget."""
+    _I18N_REFRESHERS.append(callback)
+
+
+def switch_language(language: Language) -> None:
+    """Switch the active language and refresh every registered widget."""
+    set_language(language)
+    for callback in list(_I18N_REFRESHERS):
+        try:
+            callback()
+        except (tk.TclError, Exception):
+            # A widget may have been destroyed; keep other widgets updating.
+            pass
 
 from civ5_logic import (
     ModInstallError,
@@ -730,6 +752,7 @@ class DecoButton(tk.Canvas):
         self,
         master,
         text="",
+        text_key=None,
         command=None,
         primary=False,
         font_size=12,
@@ -738,7 +761,7 @@ class DecoButton(tk.Canvas):
         pady=7,
         **kw
     ):
-        self._text = str(text)
+        self._text = str(t(text_key) if text_key is not None else text)
         self._command = command
         self._primary = primary
         self._font_size = font_size
@@ -781,6 +804,19 @@ class DecoButton(tk.Canvas):
 
         self._redraw()
         self.after_idle(self._draw_backdrop)
+
+        if text_key is not None:
+            def refresh_button():
+                try:
+                    if not self.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                # Keep transient labels (e.g. "Extracting...") while disabled.
+                if self._btn_state == "disabled":
+                    return
+                self.configure(text=t(text_key))
+            register_i18n_refresh(refresh_button)
 
     def _find_background_owner(self):
         return _get_background_owner(self)
@@ -1053,6 +1089,294 @@ def keep_modal_visible(dialog, interval=120):
     dialog.after(interval, check)
 
 
+_FLAG_IMAGES: dict[Language, object] = {}
+
+
+def _draw_star(draw, cx, cy, radius, fill):
+    """Draw a five-pointed star centred at (cx, cy)."""
+    points = []
+    for i in range(10):
+        angle = math.pi / 2 + i * math.pi / 5
+        r = radius if i % 2 == 0 else radius * 0.382
+        points.append((cx + r * math.cos(angle), cy - r * math.sin(angle)))
+    draw.polygon(points, fill=fill)
+
+
+def _make_flag_image(language: Language):
+    """Return a small PhotoImage of the flag for ``language`` (cached)."""
+    if language in _FLAG_IMAGES:
+        return _FLAG_IMAGES[language]
+
+    if Image is None:
+        _FLAG_IMAGES[language] = None
+        return None
+
+    scale = 4
+    width, height = 24 * scale, 16 * scale
+    image = Image.new("RGB", (width, height), "#FFFFFF")
+    draw = ImageDraw.Draw(image)
+
+    if language is Language.ZH:
+        draw.rectangle((0, 0, width, height), fill="#DE2910")
+        _draw_star(draw, 4 * scale, 4 * scale, 3 * scale, "#FFDE00")
+        for sx, sy in ((8, 1.6), (9.6, 3.2), (9.6, 5.6), (8, 7.2)):
+            _draw_star(draw, sx * scale, sy * scale, 1.1 * scale, "#FFDE00")
+    else:
+        stripe = height / 13
+        for i in range(13):
+            color = "#B31942" if i % 2 == 0 else "#FFFFFF"
+            y0 = int(i * stripe)
+            y1 = int((i + 1) * stripe)
+            draw.rectangle((0, y0, width, y1), fill=color)
+        canton_w = int(width * 0.4)
+        canton_h = int(stripe * 7)
+        draw.rectangle((0, 0, canton_w, canton_h), fill="#0A3161")
+        for row in range(4):
+            for col in range(5):
+                cx = canton_w * (col + 1) / 6
+                cy = canton_h * (row + 1) / 5
+                r = 0.7 * scale
+                draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill="#FFFFFF")
+
+    image = image.resize((24, 16), Image.Resampling.LANCZOS)
+    photo = ImageTk.PhotoImage(image)
+    _FLAG_IMAGES[language] = photo
+    return photo
+
+
+_LANG_POPUP_IMAGES: dict[tuple, object] = {}
+
+
+def _make_lang_popup_image(width, height, fill, outline=None, radius=6, border=1):
+    """Return a cached rounded image used by the custom language dropdown."""
+    if Image is None:
+        return None
+    key = (width, height, fill, outline, radius, border)
+    cached = _LANG_POPUP_IMAGES.get(key)
+    if cached is not None:
+        return cached
+    scale = 3
+    image = Image.new("RGBA", (width * scale, height * scale), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle(
+        (0, 0, width * scale - 1, height * scale - 1),
+        radius=radius * scale,
+        fill=fill,
+        outline=outline,
+        width=border * scale if outline else 0
+    )
+    image = image.resize((width, height), Image.Resampling.LANCZOS)
+    photo = ImageTk.PhotoImage(image)
+    _LANG_POPUP_IMAGES[key] = photo
+    return photo
+
+
+def _add_language_button(bar, window):
+    """Flag button with a themed dropdown for switching the UI language."""
+    button = tk.Canvas(
+        bar,
+        width=46,
+        height=35,
+        bg=COLOR_PANEL,
+        highlightthickness=0,
+        bd=0,
+        cursor="hand2"
+    )
+    # The flag is centred on the button: its left edge sits at x = 23 - 12 = 11.
+    icon_item = button.create_image(
+        23, 17, image=_make_flag_image(get_language())
+    )
+    state = {"popup": None, "hovered": False, "pressed": False}
+
+    def show_normal():
+        button.configure(bg=COLOR_PANEL)
+
+    def show_hover():
+        button.configure(bg=COLOR_GOLD)
+
+    def show_pressed():
+        button.configure(bg=COLOR_GOLD_PRESSED)
+
+    def close_menu(_event=None):
+        popup = state["popup"]
+        state["popup"] = None
+        if popup is not None and popup.winfo_exists():
+            try:
+                if popup.grab_current() == popup:
+                    popup.grab_release()
+            except tk.TclError:
+                pass
+            popup.destroy()
+        state["hovered"] = False
+        state["pressed"] = False
+        show_normal()
+
+    def choose(language):
+        close_menu()
+        switch_language(language)
+
+    def menu_label(language):
+        return (
+            t(Text.LANG_MENU_ZH)
+            if language is Language.ZH
+            else t(Text.LANG_MENU_EN)
+        )
+
+    def show_menu(_event=None):
+        if state["popup"] is not None and state["popup"].winfo_exists():
+            close_menu()
+            return
+        show_hover()
+
+        popup = tk.Toplevel(window)
+        state["popup"] = popup
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+
+        width = 140
+        row_height = 36
+        pad = 6
+        height = pad * 2 + row_height * 2
+
+        canvas = tk.Canvas(
+            popup,
+            width=width,
+            height=height,
+            bg=COLOR_PANEL,
+            highlightthickness=0,
+            bd=0
+        )
+        canvas.pack()
+
+        bg_image = _make_lang_popup_image(
+            width, height, COLOR_PANEL, COLOR_GOLD, 6, 1
+        )
+        if bg_image is not None:
+            canvas.create_image(0, 0, image=bg_image, anchor="nw")
+
+        hover_image = _make_lang_popup_image(
+            width - 12, row_height - 4, COLOR_GOLD, None, 4, 0
+        )
+
+        rows = []
+        for index, language in enumerate((Language.ZH, Language.EN)):
+            top = pad + index * row_height
+            centre = top + row_height // 2
+            hover_item = None
+            if hover_image is not None:
+                hover_item = canvas.create_image(
+                    6, top + 2, image=hover_image, anchor="nw", state="hidden"
+                )
+            # Flag's left edge is x = 12 inside the popup.
+            canvas.create_image(
+                12, centre, image=_make_flag_image(language), anchor="w"
+            )
+            text_item = canvas.create_text(
+                44, centre, anchor="w", text=menu_label(language),
+                fill=COLOR_TEXT, font=FONT_UI
+            )
+            rows.append((language, hover_item, text_item))
+
+        active = {"index": -1}
+
+        def set_active(index):
+            if active["index"] == index:
+                return
+            for i, (_language, hover_item, text_item) in enumerate(rows):
+                highlighted = i == index
+                if hover_item is not None:
+                    canvas.itemconfigure(
+                        hover_item, state="normal" if highlighted else "hidden"
+                    )
+                canvas.itemconfigure(
+                    text_item, fill=COLOR_BG if highlighted else COLOR_TEXT
+                )
+            active["index"] = index
+
+        def pointer_position(event):
+            return (
+                event.x_root - popup.winfo_rootx(),
+                event.y_root - popup.winfo_rooty()
+            )
+
+        def on_motion(event):
+            x, y = pointer_position(event)
+            if 0 <= x <= width and 0 <= y <= height:
+                index = (y - pad) // row_height
+                set_active(index if index in (0, 1) else -1)
+            else:
+                set_active(-1)
+
+        def on_click(event):
+            x, y = pointer_position(event)
+            if not (0 <= x <= width and 0 <= y <= height):
+                close_menu()
+                return
+            index = (y - pad) // row_height
+            if index in (0, 1):
+                choose(rows[index][0])
+            else:
+                close_menu()
+
+        popup.bind("<Motion>", on_motion)
+        popup.bind("<ButtonPress-1>", on_click)
+        popup.bind("<FocusOut>", lambda _e: close_menu())
+
+        popup.update_idletasks()
+        # Align the dropdown flag column (x = 12) with the flag on the button
+        # (x = 11) so both share the same left edge.
+        popup_x = button.winfo_rootx() - 1
+        popup_y = button.winfo_rooty() + button.winfo_height() + 2
+        popup.geometry("+{}+{}".format(popup_x, popup_y))
+        popup.deiconify()
+        popup.lift()
+        popup.grab_set()
+        popup.focus_force()
+
+    def refresh_button():
+        try:
+            if not button.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        button.itemconfigure(icon_item, image=_make_flag_image(get_language()))
+
+    def on_enter(_event):
+        state["hovered"] = True
+        if not state["pressed"]:
+            show_hover()
+
+    def on_leave(_event):
+        state["hovered"] = False
+        state["pressed"] = False
+        show_normal()
+
+    def on_press(_event):
+        state["pressed"] = True
+        show_pressed()
+
+    def on_release(_event):
+        if not button.winfo_exists():
+            return
+        was_pressed = state["pressed"]
+        state["pressed"] = False
+        if state["hovered"]:
+            show_hover()
+        else:
+            show_normal()
+        if was_pressed:
+            show_menu()
+
+    register_i18n_refresh(refresh_button)
+    button.bind("<Enter>", on_enter)
+    button.bind("<Leave>", on_leave)
+    button.bind("<ButtonPress-1>", on_press)
+    button.bind("<ButtonRelease-1>", on_release)
+    button.pack(side="right", fill="y")
+    return button
+
+
 def _make_title_button_image(kind, bg, fg, width=46, height=35):
     """Render a title-bar glyph with soft, rounded strokes."""
     if Image is None:
@@ -1200,7 +1524,10 @@ def apply_custom_titlebar(
     title: str,
     resizable: bool = False,
     min_size: tuple[int, int] | None = None,
-    close_command=None
+    close_command=None,
+    title_key=None,
+    title_kwargs=None,
+    show_language_button: bool = False
 ):
     """Replace the native title bar with a dark/gold Art Deco one."""
 
@@ -1244,9 +1571,14 @@ def apply_custom_titlebar(
         side="bottom"
     )
 
+    title_kwargs = title_kwargs or {}
+
+    def title_text():
+        return t(title_key, **title_kwargs) if title_key is not None else title
+
     label = tk.Label(
         bar,
-        text=title,
+        text=title_text(),
         bg=COLOR_PANEL,
         fg=COLOR_GOLD_LIGHT,
         font=FONT_HEADER,
@@ -1259,6 +1591,18 @@ def apply_custom_titlebar(
         fill="both",
         expand=True
     )
+
+    if title_key is not None:
+        def refresh_title():
+            try:
+                if not window.winfo_exists():
+                    return
+            except tk.TclError:
+                return
+            value = title_text()
+            label.configure(text=value)
+            window.title(value)
+        register_i18n_refresh(refresh_title)
 
     def make_title_button(text, command):
         """Title bar button with soft glyphs and a wide hover area."""
@@ -1410,6 +1754,9 @@ def apply_custom_titlebar(
         fill="y"
     )
 
+    if show_language_button:
+        _add_language_button(bar, window)
+
     def start_move(event):
         window._custom_drag_x = (
             event.x_root - window.winfo_x()
@@ -1503,14 +1850,14 @@ class ArchivePasswordDialog(tk.Toplevel):
         self.password: str | None = None
         self.cancelled = True
 
-        self.title("需要压缩包密码")
+        self.title(t(Text.PASSWORD_TITLE))
         self.configure(bg=COLOR_PANEL)
         self.resizable(False, False)
         self.transient(parent)
 
         apply_custom_titlebar(
             self,
-            "需要压缩包密码",
+            t(Text.PASSWORD_TITLE),
             close_command=self.on_cancel
         )
 
@@ -1519,7 +1866,7 @@ class ArchivePasswordDialog(tk.Toplevel):
 
         ttk.Label(
             container,
-            text=f"压缩包需要密码：\n{archive_name}",
+            text=t(Text.PASSWORD_PROMPT, archive=archive_name),
             justify="left",
             wraplength=420
         ).pack(fill="x")
@@ -1546,13 +1893,13 @@ class ArchivePasswordDialog(tk.Toplevel):
 
         DecoButton(
             buttons,
-            text="取消",
+            text=t(Text.BTN_CANCEL),
             command=self.on_cancel
         ).pack(side="right")
 
         DecoButton(
             buttons,
-            text="继续",
+            text=t(Text.BTN_CONTINUE),
             command=self.on_continue,
             primary=True
         ).pack(side="right", padx=(0, 8))
@@ -1612,7 +1959,7 @@ class ConflictDialog(tk.Toplevel):
 
         self.result = False
 
-        self.title("发现模组冲突")
+        self.title(t(Text.CONFLICT_TITLE))
 
         self.configure(bg=COLOR_PANEL)
 
@@ -1629,7 +1976,7 @@ class ConflictDialog(tk.Toplevel):
 
         apply_custom_titlebar(
             self,
-            "发现模组冲突",
+            t(Text.CONFLICT_TITLE),
             resizable=True,
             min_size=(500, 300),
             close_command=self.on_cancel
@@ -1647,13 +1994,7 @@ class ConflictDialog(tk.Toplevel):
 
         ttk.Label(
             container,
-            text=(
-                "检测到以下模组冲突。\n\n"
-                "点击「继续」后，程序将自动把下面列出的"
-                "已有文件夹移动到 Windows 回收站，"
-                "然后继续安装。\n\n"
-                "程序不会覆盖已有文件夹。"
-            ),
+            text=t(Text.CONFLICT_INFO),
             justify="left",
             wraplength=550
         ).pack(
@@ -1711,7 +2052,7 @@ class ConflictDialog(tk.Toplevel):
             text.insert(
                 "end",
                 f"{conflict.path}\n"
-                f"原因：{conflict.reason}\n\n"
+                + t(Text.CONFLICT_REASON, reason=conflict.reason) + "\n\n"
             )
 
         text.configure(state="disabled")
@@ -1719,7 +2060,7 @@ class ConflictDialog(tk.Toplevel):
         # Only one action button.
         DecoButton(
             container,
-            text="继续",
+            text=t(Text.BTN_CONTINUE),
             command=self.on_continue,
             primary=True,
             font_size=14,
@@ -1780,13 +2121,16 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         apply_custom_titlebar(
             self,
-            f"Civ5 模组包解压器 {APP_VERSION} --By Qingyin3545",
+            t(Text.APP_TITLE, version=APP_VERSION),
             resizable=True,
             min_size=(680, 560),
-            close_command=self.destroy
+            close_command=self.destroy,
+            title_key=Text.APP_TITLE,
+            title_kwargs={"version": APP_VERSION},
+            show_language_button=True
         )
 
-        self.title(f"Civ5 模组包解压器 {APP_VERSION} --By Qingyin3545")
+        self.title(t(Text.APP_TITLE, version=APP_VERSION))
 
         self.geometry("760x640")
 
@@ -1799,7 +2143,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         )
 
         self.status_var = tk.StringVar(
-            value="请选择一个或多个模组压缩包。"
+            value=t(Text.STATUS_INITIAL)
         )
 
         self.message_queue = queue.Queue()
@@ -2186,6 +2530,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         self,
         parent,
         text=None,
+        text_key=None,
         textvariable=None,
         font=None,
         fill=None,
@@ -2202,9 +2547,13 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         )
 
         label_text = (
-            text
-            if text is not None
-            else (textvariable.get() if textvariable else "")
+            t(text_key)
+            if text_key is not None
+            else (
+                text
+                if text is not None
+                else (textvariable.get() if textvariable else "")
+            )
         )
         label_text = (
             label_text.replace("\r\n", " ")
@@ -2257,6 +2606,19 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         resize_to_text()
 
+        if text_key is not None:
+            def refresh_label():
+                try:
+                    if not canvas.winfo_exists():
+                        return
+                except tk.TclError:
+                    return
+                value = t(text_key).replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+                canvas.itemconfigure("label_text", text=value)
+                canvas.itemconfigure("label_shadow", text=value)
+                resize_to_text()
+            register_i18n_refresh(refresh_label)
+
         if textvariable is not None:
 
             def update_text(*_):
@@ -2293,7 +2655,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         # Art Deco title band.
         self._create_canvas_label(
             main,
-            text="CIVILIZATION V  ·  模组解压器",
+            text_key=Text.BAND_TITLE,
             font=FONT_TITLE,
             fill=COLOR_GOLD_LIGHT,
             shadow_fill=COLOR_BG,
@@ -2304,7 +2666,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         self._create_canvas_label(
             main,
-            text="SUPER POWER  ·  MOD ARCHIVE INSTALLER",
+            text_key=Text.BAND_SUBTITLE,
             font=FONT_SUBTITLE,
             fill=COLOR_GOLD,
             shadow_fill=COLOR_BG,
@@ -2326,7 +2688,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         # Archive list.
         self._create_canvas_label(
             main,
-            text="待处理压缩包（可拖拽压缩包到此列表）",
+            text_key=Text.ARCHIVE_LIST_HEADER,
             font=FONT_HEADER,
             fill=COLOR_GOLD_LIGHT,
             shadow_fill=COLOR_BG,
@@ -2393,13 +2755,13 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         DecoButton(
             buttons,
-            text="添加压缩包",
+            text_key=Text.BTN_ADD_ARCHIVE,
             command=self.add_archives
         ).pack(side="left")
 
         DecoButton(
             buttons,
-            text="移除选中项",
+            text_key=Text.BTN_REMOVE_SELECTED,
             command=self.remove_selected
         ).pack(
             side="left",
@@ -2408,14 +2770,14 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         DecoButton(
             buttons,
-            text="清空列表",
+            text_key=Text.BTN_CLEAR_LIST,
             command=self.clear_archives
         ).pack(side="left")
 
         # Output directory.
         self._create_canvas_label(
             main,
-            text="输出目录",
+            text_key=Text.OUTPUT_DIR_LABEL,
             font=FONT_HEADER,
             fill=COLOR_GOLD_LIGHT,
             shadow_fill=COLOR_BG,
@@ -2445,7 +2807,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         DecoButton(
             output_frame,
-            text="浏览...",
+            text_key=Text.BTN_BROWSE,
             command=self.choose_output
         ).pack(
             side="left",
@@ -2454,7 +2816,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         DecoButton(
             output_frame,
-            text="检测",
+            text_key=Text.BTN_CHECK,
             command=self.check_output_directory
         ).pack(
             side="left",
@@ -2491,7 +2853,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         self.install_button = DecoButton(
             bottom,
-            text="开始安装模组",
+            text_key=Text.BTN_START_INSTALL,
             command=self.start_install,
             primary=True,
             font_size=14,
@@ -2610,9 +2972,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                     result = message[3]
 
                     self.log_message(
-                        "[等待确认] 发现 "
-                        f"{len(conflicts)} 个冲突，"
-                        "请在弹出的窗口中处理。"
+                        t(Text.LOG_WAIT_CONFIRM, count=len(conflicts))
                     )
 
                     dialog = ConflictDialog(
@@ -2675,16 +3035,16 @@ class Civ5ModInstaller(TkinterDnD.Tk):
     def add_archives(self):
 
         files = filedialog.askopenfilenames(
-            title="选择模组压缩包",
+            title=t(Text.DIALOG_SELECT_ARCHIVES),
             filetypes=[
                 (
-                    "支持的压缩包",
+                    t(Text.FILETYPE_ARCHIVES),
                     "*.zip *.7z *.rar"
                 ),
-                ("ZIP 文件", "*.zip"),
-                ("7-Zip 文件", "*.7z"),
-                ("RAR 文件", "*.rar"),
-                ("所有文件", "*.*")
+                (t(Text.FILETYPE_ZIP), "*.zip"),
+                (t(Text.FILETYPE_7Z), "*.7z"),
+                (t(Text.FILETYPE_RAR), "*.rar"),
+                (t(Text.FILETYPE_ALL), "*.*")
             ]
         )
 
@@ -2719,13 +3079,11 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         if added:
             self.status_var.set(
-                f"已添加 {added} 个压缩包。"
+                t(Text.STATUS_ADDED, count=added)
             )
         elif filenames:
             self.status_var.set(
-                "没有新增压缩包"
-                "（支持 ZIP、7Z、RAR；"
-                "已添加项会自动忽略）。"
+                t(Text.STATUS_NO_NEW)
             )
 
     def remove_selected(self):
@@ -2752,7 +3110,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
     def choose_output(self):
 
         directory = filedialog.askdirectory(
-            title="选择模组输出目录",
+            title=t(Text.DIALOG_SELECT_OUTPUT),
             initialdir=self.output_var.get(),
             mustexist=False
         )
@@ -2768,8 +3126,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if not output_path or not Path(output_path).is_dir():
 
             self.show_completion_dialog(
-                "提示",
-                "请选择一个存在的输出目录后再检测。"
+                t(Text.TITLE_NOTICE),
+                t(Text.MSG_SELECT_EXISTING_OUTPUT)
             )
 
             return
@@ -2780,15 +3138,12 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         )
 
         if duplicate_warnings or root_warnings:
-            message = "检测完成，发现以下问题："
+            message = t(Text.MSG_CHECK_FOUND)
         else:
-            message = (
-                "未发现相同 ID 和版本的重复模组，"
-                "也未发现可能导致游戏异常的目录内容。"
-            )
+            message = t(Text.MSG_CHECK_CLEAN)
 
         self.show_completion_dialog(
-            "输出目录检测",
+            t(Text.TITLE_OUTPUT_CHECK),
             message,
             duplicate_warnings,
             root_warnings,
@@ -2807,8 +3162,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if not self.archive_paths:
 
             self.show_completion_dialog(
-                "提示",
-                "请先添加至少一个压缩包。"
+                t(Text.TITLE_NOTICE),
+                t(Text.MSG_ADD_FIRST)
             )
 
             return
@@ -2818,8 +3173,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if not output_path:
 
             self.show_completion_dialog(
-                "提示",
-                "请选择输出目录。"
+                t(Text.TITLE_NOTICE),
+                t(Text.MSG_SELECT_OUTPUT_DIR)
             )
 
             return
@@ -2829,9 +3184,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if send2trash is None:
 
             self.show_completion_dialog(
-                "缺少依赖",
-                "请先安装 Send2Trash：\n\n"
-                "pip install Send2Trash"
+                t(Text.TITLE_MISSING_DEP),
+                t(Text.MSG_SEND2TRASH_MISSING, cmd="pip install Send2Trash")
             )
 
             return
@@ -2842,26 +3196,24 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if any(p.suffix.lower() == ".7z" for p in selected_archives):
             if py7zr is None:
                 self.show_completion_dialog(
-                    "缺少依赖",
-                    "检测到 7Z 文件，请先安装：\n\n"
-                    "pip install py7zr"
+                    t(Text.TITLE_MISSING_DEP),
+                    t(Text.MSG_7Z_MISSING, cmd="pip install py7zr")
                 )
                 return
 
         if any(p.suffix.lower() == ".rar" for p in selected_archives):
             if rarfile is None:
                 self.show_completion_dialog(
-                    "缺少依赖",
-                    "检测到 RAR 文件，请先安装：\n\n"
-                    "pip install rarfile"
+                    t(Text.TITLE_MISSING_DEP),
+                    t(Text.MSG_RAR_MISSING, cmd="pip install rarfile")
                 )
                 return
 
         if output.exists() and not output.is_dir():
 
             self.show_completion_dialog(
-                "提示",
-                "输出路径已存在，但不是文件夹。"
+                t(Text.TITLE_NOTICE),
+                t(Text.MSG_OUTPUT_NOT_DIR)
             )
 
             return
@@ -2873,11 +3225,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if duplicate_warnings or root_warnings:
 
             self.show_completion_dialog(
-                "安装前检查",
-                (
-                    "输出目录存在问题。请先处理后点击“重试”；"
-                    "只有检查通过后才会继续安装。"
-                ),
+                t(Text.TITLE_PRECHECK),
+                t(Text.MSG_PRECHECK_RETRY),
                 duplicate_warnings,
                 root_warnings,
                 output,
@@ -2890,7 +3239,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         self.install_button.configure(
             state="disabled",
-            text="正在解压..."
+            text=t(Text.BTN_INSTALLING)
         )
 
         self.progress.configure(
@@ -2899,11 +3248,11 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         )
 
         self.status_var.set(
-            "正在检查压缩包..."
+            t(Text.STATUS_CHECKING)
         )
 
         self.log_message(
-            "========== 开始处理 =========="
+            t(Text.LOG_START)
         )
 
         threading.Thread(
@@ -2927,8 +3276,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             os.startfile(str(output_dir))
         except OSError as exc:
             self.show_completion_dialog(
-                "打开输出目录失败",
-                f"无法打开输出目录：\n{exc}"
+                t(Text.TITLE_OPEN_FAILED),
+                t(Text.MSG_OPEN_FAILED, exc=exc)
             )
 
     def show_completion_dialog(
@@ -2971,7 +3320,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if root_warnings:
             notices.append((
                 "layout_header",
-                "根目录检查：以下内容可能导致游戏异常："
+                t(Text.NOTICE_ROOT_HEADER)
             ))
             notices.extend(("layout", warning) for warning in root_warnings)
 
@@ -3036,7 +3385,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
             DecoButton(
                 buttons,
-                text="重试",
+                text=t(Text.BTN_RETRY),
                 command=retry
             ).pack(side="right")
 
@@ -3050,13 +3399,13 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
             DecoButton(
                 buttons,
-                text="打开输出目录",
+                text=t(Text.BTN_OPEN_OUTPUT),
                 command=open_output
             ).pack(side="left")
 
             DecoButton(
                 buttons,
-                text="忽略",
+                text=t(Text.BTN_IGNORE),
                 command=dialog.destroy
             ).pack(side="right")
 
@@ -3064,7 +3413,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
             DecoButton(
                 buttons,
-                text="确定",
+                text=t(Text.BTN_OK),
                 command=dialog.destroy,
                 primary=True
             ).pack(side="right")
@@ -3092,7 +3441,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         self.install_button.configure(
             state="normal",
-            text="开始安装模组"
+            text=t(Text.BTN_START_INSTALL)
         )
 
         self.status_var.set(summary)
@@ -3101,18 +3450,17 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if failures:
 
             self.log_message(
-                "========== 未完成项目 =========="
+                t(Text.LOG_UNFINISHED)
             )
 
             for item in failures:
                 self.log_message(item)
 
             self.show_completion_dialog(
-                "处理完成（有未完成项目）",
+                t(Text.SUMMARY_WITH_FAILURES),
                 (
                     summary
-                    + f"\n另有 {len(failures)} 个项目未能安装，"
-                    "详情请查看日志。"
+                    + t(Text.SUMMARY_WITH_FAILURES_DETAIL, count=len(failures))
                 ),
                 version_warnings,
                 root_warnings,
@@ -3122,7 +3470,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         else:
 
             self.show_completion_dialog(
-                "处理完成",
+                t(Text.SUMMARY_DONE),
                 summary,
                 version_warnings,
                 root_warnings,
