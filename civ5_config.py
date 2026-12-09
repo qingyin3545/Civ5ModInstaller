@@ -6,7 +6,7 @@ Configuration constants for the Civ5 Mod Archive Installer.
 from pathlib import Path
 
 
-APP_VERSION = "v2.4"
+APP_VERSION = "v2.5"
 
 USER_HOME = Path.home()
 
