@@ -2112,6 +2112,11 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             if text is not None
             else (textvariable.get() if textvariable else "")
         )
+        label_text = (
+            label_text.replace("\r\n", " ")
+            .replace("\n", " ")
+            .replace("\r", " ")
+        )
 
         label_font = font or FONT_UI
 
@@ -2161,7 +2166,12 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         if textvariable is not None:
 
             def update_text(*_):
-                value = textvariable.get()
+                value = (
+                    textvariable.get()
+                    .replace("\r\n", " ")
+                    .replace("\n", " ")
+                    .replace("\r", " ")
+                )
                 canvas.itemconfigure(item, text=value)
                 canvas.itemconfigure("label_shadow", text=value)
                 resize_to_text()
