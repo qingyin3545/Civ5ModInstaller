@@ -1406,6 +1406,9 @@ class ArchivePasswordDialog(tk.Toplevel):
     ):
 
         super().__init__(parent)
+        # Hide until the themed layout and final geometry are ready, otherwise
+        # Tk briefly maps a native-titled window at the default screen corner.
+        self.withdraw()
 
         self.password: str | None = None
         self.cancelled = True
@@ -1469,6 +1472,7 @@ class ArchivePasswordDialog(tk.Toplevel):
         self.bind("<Return>", lambda _event: self.on_continue())
 
         center_window(self, parent)
+        self.deiconify()
         self.lift()
         self.focus_force()
 
@@ -1512,6 +1516,9 @@ class ConflictDialog(tk.Toplevel):
     ):
 
         super().__init__(parent)
+        # Avoid a native-titled window flashing at the default corner before
+        # the Art Deco styling and centered geometry are applied.
+        self.withdraw()
 
         self.result = False
 
@@ -1637,6 +1644,7 @@ class ConflictDialog(tk.Toplevel):
         )
 
         center_window(self, parent)
+        self.deiconify()
         self.lift()
         self.focus_force()
 
@@ -1674,6 +1682,9 @@ class Civ5ModInstaller(TkinterDnD.Tk):
     def __init__(self):
 
         super().__init__()
+        # Hide the native Tk window until the custom titlebar and centered
+        # geometry are ready to avoid a brief flash at the screen corner.
+        self.withdraw()
 
         self._setup_styles()
 
@@ -1710,6 +1721,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         # Center the main window first; modal dialogs centered on it will then
         # also appear centered on screen instead of following the WM slot.
         center_window(self)
+        self.deiconify()
 
         self._queue_after_id = None
 
@@ -2825,6 +2837,9 @@ class Civ5ModInstaller(TkinterDnD.Tk):
     ):
 
         dialog = tk.Toplevel(self)
+        # Keep the window unmapped until styling and centering are complete so
+        # it does not flash at the default screen corner.
+        dialog.withdraw()
         dialog.title(title)
         dialog.configure(bg=COLOR_PANEL)
         dialog.resizable(False, False)
@@ -2952,6 +2967,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         center_window(dialog, self)
 
+        dialog.deiconify()
         dialog.lift()
         dialog.grab_set()
         keep_modal_visible(dialog)
