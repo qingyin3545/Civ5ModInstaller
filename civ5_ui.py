@@ -1980,10 +1980,16 @@ def _apply_rounded_corners(window):
         pass
 
 
-def _place_window_centered(window, parent=None):
-    """Place a window at the center of its parent, or of the screen."""
+def _place_window_centered(window, parent=None, refresh=True):
+    """Place a window at the center of its parent, or of the screen.
 
-    window.update_idletasks()
+    ``refresh`` runs the geometry manager first so the size is known during
+    construction. The after_idle re-center passes False: forcing an idle
+    flush there can lay the content out at its natural (larger) height before
+    Tk applies the requested geometry, visibly shrinking the archive list.
+    """
+    if refresh:
+        window.update_idletasks()
 
     width = window.winfo_width()
     height = window.winfo_height()
@@ -2032,7 +2038,10 @@ def center_window(window, parent=None):
     def re_center():
         try:
             if window.winfo_exists():
-                _place_window_centered(window, parent)
+                # Only reposition. Do not flush geometry here: that races with
+                # Tk applying the requested size and makes the list area grow
+                # then shrink at startup.
+                _place_window_centered(window, parent, refresh=False)
         except tk.TclError:
             pass
 
