@@ -55,6 +55,7 @@ from civ5_config import (
     APP_VERSION,
     DEFAULT_OUTPUT_DIR,
     BACKGROUND_IMAGE,
+    APP_ICON,
     ENABLE_BACKGROUND_IMAGE,
     COLOR_BG,
     COLOR_PANEL,
@@ -1017,8 +1018,16 @@ def _windows_window_handle(window):
         return None
 
 
-def _show_in_taskbar(window):
-    """Keep an override-redirect window visible in the Windows taskbar."""
+def _strip_native_chrome(window):
+    """Remove the native caption/border via Win32 but keep a normal
+    top-level window, so Windows still gives us a taskbar icon.
+
+    overrideredirect() turns a window into a tool window and makes the
+    taskbar button intermittent. Instead we leave the window as a regular
+    overlapped window and just clear the style bits that draw the native
+    title bar and resize border. Tk is free to rewrite the style while
+    mapping, so callers re-apply this on every <Map>.
+    """
     hwnd = _windows_window_handle(window)
     if hwnd is None:
         return
@@ -1031,14 +1040,151 @@ def _show_in_taskbar(window):
         get_long.restype = ctypes.c_longlong
         set_long.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong]
         set_long.restype = ctypes.c_longlong
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+        ]
+        user32.SetWindowPos.restype = ctypes.c_bool
 
-        GWL_EXSTYLE = -20
-        WS_EX_TOOLWINDOW = 0x00000080
-        WS_EX_APPWINDOW = 0x00040000
+        GWL_STYLE = -16
+        WS_BORDER = 0x00800000
+        WS_CAPTION = 0x00C00000
+        WS_THICKFRAME = 0x00040000
+        WS_DLGFRAME = 0x00400000
+        WS_SYSMENU = 0x00080000
+        WS_MINIMIZEBOX = 0x00020000
+        WS_MAXIMIZEBOX = 0x00010000
 
-        style = get_long(hwnd, GWL_EXSTYLE)
-        style = (style & ~WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
-        set_long(hwnd, GWL_EXSTYLE, style)
+        chrome = (
+            WS_BORDER
+            | WS_CAPTION
+            | WS_THICKFRAME
+            | WS_DLGFRAME
+            | WS_SYSMENU
+            | WS_MINIMIZEBOX
+            | WS_MAXIMIZEBOX
+        )
+
+        style = get_long(hwnd, GWL_STYLE)
+        style &= ~chrome
+        set_long(hwnd, GWL_STYLE, style)
+
+        # SWP_FRAMECHANGED forces Windows to recompute the non-client area
+        # so the removed caption/border actually disappears.
+        SWP_NOSIZE = 0x0001
+        SWP_NOMOVE = 0x0002
+        SWP_NOZORDER = 0x0004
+        SWP_NOACTIVATE = 0x0010
+        SWP_FRAMECHANGED = 0x0020
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE
+            | SWP_NOMOVE
+            | SWP_NOZORDER
+            | SWP_NOACTIVATE
+            | SWP_FRAMECHANGED,
+        )
+    except Exception:
+        pass
+
+
+def _set_app_user_model_id():
+    """Give the process its own taskbar identity.
+
+    Without this, running from source groups the window under python.exe
+    and the taskbar shows the interpreter's default icon. Must be called
+    before the window is mapped.
+    """
+    try:
+        shell32 = ctypes.windll.shell32
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [
+            ctypes.c_wchar_p
+        ]
+        shell32.SetCurrentProcessExplicitAppUserModelID.restype = (
+            ctypes.c_long
+        )
+        shell32.SetCurrentProcessExplicitAppUserModelID(
+            "Civ5ModInstaller.App"
+        )
+    except Exception:
+        pass
+
+
+def _set_window_icon(window):
+    """Apply the app icon via Win32 WM_SETICON.
+
+    Tk's iconbitmap() does not populate WM_GETICON for these windows,
+    but the taskbar and Alt-Tab use the icon set through WM_SETICON.
+    Apply it to every themed window so dialogs match the main window.
+    """
+    hwnd = _windows_window_handle(window)
+    if hwnd is None:
+        return
+
+    if not APP_ICON.is_file():
+        return
+
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        load_image = user32.LoadImageW
+        load_image.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        load_image.restype = wintypes.HANDLE
+        send_message = user32.SendMessageW
+        send_message.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        send_message.restype = ctypes.c_longlong
+
+        IMAGE_ICON = 1
+        LR_LOADFROMFILE = 0x0010
+        WM_SETICON = 0x0080
+        ICON_BIG = 1
+        ICON_SMALL = 0
+
+        big = load_image(
+            None, str(APP_ICON), IMAGE_ICON, 32, 32, LR_LOADFROMFILE
+        )
+        small = load_image(
+            None, str(APP_ICON), IMAGE_ICON, 16, 16, LR_LOADFROMFILE
+        )
+        if big:
+            send_message(
+                hwnd,
+                WM_SETICON,
+                wintypes.WPARAM(ICON_BIG),
+                wintypes.LPARAM(big),
+            )
+        if small:
+            send_message(
+                hwnd,
+                WM_SETICON,
+                wintypes.WPARAM(ICON_SMALL),
+                wintypes.LPARAM(small),
+            )
+        # The HICONs must stay alive for the window lifetime; do not
+        # destroy them here.
     except Exception:
         pass
 
@@ -1784,13 +1930,17 @@ def apply_custom_titlebar(
 ):
     """Replace the native title bar with a dark/gold Art Deco one."""
 
-    window.overrideredirect(True)
-    # Tk rewrites the extended style while mapping the window, so apply the
-    # taskbar flag afterwards. This keeps minimize/restore usable.
+    _set_app_user_model_id()
+
+    # Keep a normal top-level window (stable taskbar icon) and strip the
+    # native chrome through Win32 instead of using overrideredirect().
+    # Tk may rewrite the style while mapping, so re-apply on every <Map>.
+    _strip_native_chrome(window)
     window.bind(
         "<Map>",
         lambda event: (
-            _show_in_taskbar(window),
+            _strip_native_chrome(window),
+            _set_window_icon(window),
             _apply_rounded_corners(window)
         ),
         add="+"
@@ -1800,7 +1950,10 @@ def apply_custom_titlebar(
         lambda event: _apply_rounded_corners(window),
         add="+"
     )
-    window.after(0, lambda: _apply_rounded_corners(window))
+    window.after(0, lambda: (
+        _set_window_icon(window),
+        _apply_rounded_corners(window)
+    ))
 
     bar = tk.Frame(
         window,

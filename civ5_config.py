@@ -42,6 +42,12 @@ BACKGROUND_IMAGE = (
     / "SP_Atlas_2.png"
 )
 
+APP_ICON = (
+    Path(__file__).resolve().parent
+    / "srcImg"
+    / "Icon.ico"
+)
+
 # ------------------------------------------------------------
 # Art Deco / Civilization V inspired palette
 # ------------------------------------------------------------

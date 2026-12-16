@@ -83,7 +83,7 @@ jobs:
         env:
           TAG: ${{ steps.version.outputs.tag }}
         run: |
-          python -m PyInstaller --onefile --windowed --name Civ5ModInstaller --icon "srcImg/Icon.ico" --collect-all py7zr --collect-all rarfile --collect-all pyzipper --collect-all send2trash --collect-all tkinterdnd2 --collect-all PIL --add-data "srcImg/SP_Atlas_2.png;srcImg" civ5_mod_installer.py
+          python -m PyInstaller --onefile --windowed --name Civ5ModInstaller --icon "srcImg/Icon.ico" --collect-all py7zr --collect-all rarfile --collect-all pyzipper --collect-all send2trash --collect-all tkinterdnd2 --collect-all PIL --add-data "srcImg/SP_Atlas_2.png;srcImg" --add-data "srcImg/Icon.ico;srcImg" civ5_mod_installer.py
           Copy-Item -Path dist/Civ5ModInstaller.exe -Destination "dist/Civ5ModInstaller-${env:TAG}.exe"
 
       - name: Create and push tag
