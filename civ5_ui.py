@@ -1082,22 +1082,34 @@ def _limit_maximize_to_workarea(window):
         old_proc = user32.GetWindowLongPtrW(hwnd, GWL_WNDPROC)
         state = {"old": old_proc}
 
+        py_gil_ensure = ctypes.pythonapi.PyGILState_Ensure
+        py_gil_ensure.restype = ctypes.c_int
+        py_gil_release = ctypes.pythonapi.PyGILState_Release
+        py_gil_release.argtypes = [ctypes.c_int]
+        py_gil_release.restype = None
+
         def wndproc(h, msg, wp, lp):
+            # Windows can deliver this callback on a thread without a Python
+            # thread state; acquire the GIL before touching Python objects.
+            gil = py_gil_ensure()
             try:
-                if msg == WM_GETMINMAXINFO and lp:
-                    area = wintypes.RECT()
-                    if user32.SystemParametersInfoW(
-                        SPI_GETWORKAREA, 0, ctypes.byref(area), 0
-                    ):
-                        mmi = ctypes.cast(lp, ctypes.POINTER(MINMAXINFO)).contents
-                        mmi.ptMaxPosition.x = area.left
-                        mmi.ptMaxPosition.y = area.top
-                        mmi.ptMaxSize.x = area.right - area.left
-                        mmi.ptMaxSize.y = area.bottom - area.top
-                        return 0
-            except Exception:
-                pass
-            return user32.CallWindowProcW(state["old"], h, msg, wp, lp)
+                try:
+                    if msg == WM_GETMINMAXINFO and lp:
+                        area = wintypes.RECT()
+                        if user32.SystemParametersInfoW(
+                            SPI_GETWORKAREA, 0, ctypes.byref(area), 0
+                        ):
+                            mmi = ctypes.cast(lp, ctypes.POINTER(MINMAXINFO)).contents
+                            mmi.ptMaxPosition.x = area.left
+                            mmi.ptMaxPosition.y = area.top
+                            mmi.ptMaxSize.x = area.right - area.left
+                            mmi.ptMaxSize.y = area.bottom - area.top
+                            return 0
+                except Exception:
+                    pass
+                return user32.CallWindowProcW(state["old"], h, msg, wp, lp)
+            finally:
+                py_gil_release(gil)
 
         new_proc = WNDPROC(wndproc)
         user32.SetWindowLongPtrW(
@@ -1947,15 +1959,18 @@ def _begin_system_move(window, hit_test: int, event=None):
 
 
 def _minimize_window(window):
-    """Minimize a borderless window without hitting Tk's override-redirect guard."""
+    """Minimize through Tk so Win32 callbacks stay on the Tk thread."""
+    try:
+        window.iconify()
+        return
+    except tk.TclError:
+        pass
     hwnd = _windows_window_handle(window)
     if hwnd is not None:
         try:
             ctypes.windll.user32.ShowWindow(hwnd, 6)  # SW_MINIMIZE
-            return
         except Exception:
             pass
-    window.iconify()
 
 
 def _apply_rounded_corners(window):
@@ -2048,6 +2063,33 @@ def center_window(window, parent=None):
     window.after_idle(re_center)
 
 
+def _disable_window_transitions(window):
+    """Disable the DWM restore animation that replays a stale window bitmap."""
+    hwnd = _windows_window_handle(window)
+    if hwnd is None:
+        return
+    try:
+        dwm = ctypes.windll.dwmapi
+        dwm.DwmSetWindowAttribute.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint
+        ]
+        value = ctypes.c_int(1)  # DWMWA_TRANSITIONS_FORCEDISABLED
+        dwm.DwmSetWindowAttribute(
+            hwnd, 3, ctypes.byref(value), ctypes.sizeof(value)
+        )
+    except Exception:
+        pass
+
+
+def paint_then_reveal(window):
+    """Finish every pending widget paint while hidden, then show at once."""
+    window.update()
+    try:
+        window.attributes("-alpha", 1.0)
+    except tk.TclError:
+        pass
+
+
 def reveal_when_painted(window):
     """Map ``window`` only after all of its widgets are painted.
 
@@ -2061,11 +2103,7 @@ def reveal_when_painted(window):
     except tk.TclError:
         pass
     window.deiconify()
-    window.update()
-    try:
-        window.attributes("-alpha", 1.0)
-    except tk.TclError:
-        pass
+    paint_then_reveal(window)
 
 
 def apply_custom_titlebar(
@@ -2088,16 +2126,39 @@ def apply_custom_titlebar(
     # native chrome through Win32 instead of using overrideredirect().
     # Tk may rewrite the style while mapping, so re-apply on every <Map>.
     _strip_native_chrome(window)
-    window.bind(
-        "<Map>",
-        lambda event: (
-            _strip_native_chrome(window),
-            _limit_maximize_to_workarea(window),
-            _set_window_icon(window),
-            _apply_rounded_corners(window)
-        ),
-        add="+"
-    )
+    _disable_window_transitions(window)
+
+    def on_map(event=None):
+        # Child widgets also deliver <Map> through the toplevel bindtag; only
+        # the window's own map needs this treatment.
+        if event is not None and getattr(event, "widget", window) != window:
+            return
+        _strip_native_chrome(window)
+        _disable_window_transitions(window)
+        _limit_maximize_to_workarea(window)
+        _set_window_icon(window)
+        _apply_rounded_corners(window)
+        # The first map is handled by reveal_when_painted(); changing alpha
+        # here would re-introduce the startup flash. Only a real taskbar
+        # restore, flagged by on_unmap, needs the delayed reveal.
+        if getattr(window, "_restore_pending", False):
+            window._restore_pending = False
+
+            window.after(10, lambda: paint_then_reveal(window))
+
+    def on_unmap(event=None):
+        if event is not None and getattr(event, "widget", window) != window:
+            return
+        # Going transparent before the system snapshots the window prevents
+        # a white/native-caption frame being replayed on taskbar restore.
+        window._restore_pending = True
+        try:
+            window.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
+
+    window.bind("<Map>", on_map, add="+")
+    window.bind("<Unmap>", on_unmap, add="+")
     window.bind(
         "<Configure>",
         lambda event: _apply_rounded_corners(window),
