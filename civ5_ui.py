@@ -1828,6 +1828,34 @@ def _make_title_button_image(kind, bg, fg, width=46, height=35):
     return ImageTk.PhotoImage(image)
 
 
+def _begin_system_move(window, hit_test: int, event=None):
+    """Hand dragging/resizing to Windows' native modal move/size loop.
+
+    We POST WM_NCLBUTTONDOWN (rather than SendMessage) so Windows runs its
+    built-in move/size loop without blocking inside a ctypes call. A blocking
+    SendMessage enters that loop with the GIL released and can crash the Tk
+    main thread. Native move/size is smooth and repaints only the moved edge,
+    unlike Tk's per-motion geometry() updates which repaint the whole window.
+    """
+    hwnd = _windows_window_handle(window)
+    if hwnd is None:
+        return
+    try:
+        user32 = ctypes.windll.user32
+        user32.ReleaseCapture()
+        user32.PostMessageW.argtypes = [
+            ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t
+        ]
+        user32.PostMessageW.restype = ctypes.c_bool
+        if event is not None:
+            lparam = ((event.y_root & 0xFFFF) << 16) | (event.x_root & 0xFFFF)
+        else:
+            lparam = 0
+        user32.PostMessageW(hwnd, 0x00A1, hit_test, lparam)  # WM_NCLBUTTONDOWN
+    except Exception:
+        pass
+
+
 def _minimize_window(window):
     """Minimize a borderless window without hitting Tk's override-redirect guard."""
     hwnd = _windows_window_handle(window)
@@ -1847,7 +1875,12 @@ def _apply_rounded_corners(window):
         return
 
     try:
-        rounded = not getattr(window, "_custom_maximized", False)
+        user32 = ctypes.windll.user32
+        user32.IsZoomed.argtypes = [ctypes.c_void_p]
+        user32.IsZoomed.restype = ctypes.c_bool
+        # Ask Windows directly so native maximize/restore (button, double
+        # click, or Aero Snap drag) always keeps the corner state in sync.
+        rounded = not bool(user32.IsZoomed(hwnd))
         preference = ctypes.c_int(2 if rounded else 1)
         # DWMWA_WINDOW_CORNER_PREFERENCE: 1 = don't round, 2 = round.
         ctypes.windll.dwmapi.DwmSetWindowAttribute(
@@ -1951,6 +1984,7 @@ def apply_custom_titlebar(
         add="+"
     )
     window.after(0, lambda: (
+        _strip_native_chrome(window),
         _set_window_icon(window),
         _apply_rounded_corners(window)
     ))
@@ -2127,6 +2161,22 @@ def apply_custom_titlebar(
     )
 
     def toggle_maximize():
+        hwnd = _windows_window_handle(window)
+        if hwnd is not None:
+            try:
+                user32 = ctypes.windll.user32
+                user32.IsZoomed.argtypes = [ctypes.c_void_p]
+                user32.IsZoomed.restype = ctypes.c_bool
+                user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+                user32.ShowWindow.restype = ctypes.c_bool
+                if user32.IsZoomed(hwnd):
+                    user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+                else:
+                    user32.ShowWindow(hwnd, 3)   # SW_MAXIMIZE
+                return
+            except Exception:
+                pass
+        # Non-Windows fallback: toggle geometry directly.
         if getattr(window, "_custom_maximized", False):
             window.geometry(window._custom_normal_geometry)
             window._custom_maximized = False
@@ -2167,25 +2217,13 @@ def apply_custom_titlebar(
         _add_language_button(bar, window)
 
     def start_move(event):
-        window._custom_drag_x = (
-            event.x_root - window.winfo_x()
-        )
-        window._custom_drag_y = (
-            event.y_root - window.winfo_y()
-        )
-
-    def do_move(event):
-        if getattr(window, "_custom_maximized", False):
+        if event.num != 1:
             return
-
-        x = event.x_root - window._custom_drag_x
-        y = event.y_root - window._custom_drag_y
-
-        window.geometry(f"+{x}+{y}")
+        _begin_system_move(window, 2, event)  # HTCAPTION
+        return "break"
 
     for widget in (bar, label):
         widget.bind("<ButtonPress-1>", start_move)
-        widget.bind("<B1-Motion>", do_move)
 
     if resizable:
 
@@ -2204,36 +2242,12 @@ def apply_custom_titlebar(
         )
 
         def start_resize(event):
-            window._custom_resize_x = event.x_root
-            window._custom_resize_y = event.y_root
-            window._custom_resize_w = window.winfo_width()
-            window._custom_resize_h = window.winfo_height()
-
-        def do_resize(event):
-            min_w, min_h = min_size or (200, 150)
-
-            width = max(
-                min_w,
-                (
-                    window._custom_resize_w
-                    + event.x_root
-                    - window._custom_resize_x
-                )
-            )
-
-            height = max(
-                min_h,
-                (
-                    window._custom_resize_h
-                    + event.y_root
-                    - window._custom_resize_y
-                )
-            )
-
-            window.geometry(f"{width}x{height}")
+            if event.num != 1:
+                return
+            _begin_system_move(window, 17, event)  # HTBOTTOMRIGHT
+            return "break"
 
         grip.bind("<ButtonPress-1>", start_resize)
-        grip.bind("<B1-Motion>", do_resize)
 
     return bar
 
