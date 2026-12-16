@@ -778,6 +778,7 @@ class DecoButton(tk.Canvas):
         bold=False,
         padx=18,
         pady=7,
+        fixed_width=None,
         **kw
     ):
         self._text = str(t(text_key) if text_key is not None else text)
@@ -787,6 +788,7 @@ class DecoButton(tk.Canvas):
         self._bold = bold
         self._padx = padx
         self._pady = pady
+        self._fixed_width = fixed_width
         self._btn_state = kw.pop("state", "normal")
         self._hover = False
         self._pressed = False
@@ -861,7 +863,7 @@ class DecoButton(tk.Canvas):
         bbox = probe.textbbox((0, 0), self._text, font=font)
         text_width = (bbox[2] - bbox[0]) / scale
         text_height = (bbox[3] - bbox[1]) / scale
-        width = int(text_width + 2 * self._padx)
+        width = self._fixed_width if self._fixed_width is not None else int(text_width + 2 * self._padx)
         height = int(text_height + 2 * self._pady)
 
         styles = {
@@ -2579,26 +2581,31 @@ class ConflictDialog(tk.Toplevel):
             directory = Path(self._parent.output_var.get())
             self._parent.open_output_directory(directory)
 
-        # pack side="right": later widgets appear further left, so this
-        # open-output button sits to the left of the continue button.
+        # Create the wider open-output button first and reuse its measured
+        # width for the continue button, so both share one width in any
+        # language. Pack continue first so it stays on the far right.
+        open_output_btn = DecoButton(
+            action_frame,
+            text=t(Text.BTN_OPEN_OUTPUT),
+            command=open_output,
+            font_size=14,
+            bold=True
+        )
+        button_width = open_output_btn.winfo_reqwidth()
+
         DecoButton(
             action_frame,
             text=t(Text.BTN_CONTINUE),
             command=self.on_continue,
             primary=True,
             font_size=14,
-            bold=True
+            bold=True,
+            fixed_width=button_width
         ).pack(
             side="right"
         )
 
-        DecoButton(
-            action_frame,
-            text=t(Text.BTN_OPEN_OUTPUT),
-            command=open_output,
-            font_size=14,
-            bold=True
-        ).pack(
+        open_output_btn.pack(
             side="right",
             padx=(0, 8)
         )
