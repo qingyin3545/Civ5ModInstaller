@@ -114,6 +114,7 @@ class Text(str, Enum):
     ERR_AES_PYZIPPER = "err_aes_pyzipper"
     ERR_PY7ZR_MISSING = "err_py7zr_missing"
     ERR_RARFILE_MISSING = "err_rarfile_missing"
+    ERR_RAR_TOOL_MISSING = "err_rar_tool_missing"
     ERR_UNSUPPORTED_FORMAT = "err_unsupported_format"
     ERR_WRONG_PASSWORD = "err_wrong_password"
     ERR_EXTRACT_FAILED = "err_extract_failed"
@@ -281,6 +282,10 @@ _TRANSLATIONS = {
         Text.ERR_AES_PYZIPPER: "该 ZIP 使用 AES 加密，请先安装 pyzipper：\n\n{cmd}",
         Text.ERR_PY7ZR_MISSING: "缺少 py7zr，请执行：pip install py7zr",
         Text.ERR_RARFILE_MISSING: "缺少 rarfile，请执行：pip install rarfile",
+        Text.ERR_RAR_TOOL_MISSING: (
+            "解压 RAR 需要外部解压工具（UnRAR.exe），但未能找到。\n"
+            "请重新下载完整的安装包；或安装 WinRAR / 7-Zip 后重试。"
+        ),
         Text.ERR_UNSUPPORTED_FORMAT: "不支持的压缩格式：{suffix}",
         Text.ERR_WRONG_PASSWORD: "密码错误，请重新输入。",
         Text.ERR_EXTRACT_FAILED: "解压失败：{archive}\n{exc}",
@@ -478,6 +483,11 @@ _TRANSLATIONS = {
         ),
         Text.ERR_PY7ZR_MISSING: "py7zr is missing. Run: pip install py7zr",
         Text.ERR_RARFILE_MISSING: "rarfile is missing. Run: pip install rarfile",
+        Text.ERR_RAR_TOOL_MISSING: (
+            "Extracting RAR requires an external UnRAR tool, which was "
+            "not found.\nPlease re-download the complete installer, or "
+            "install WinRAR / 7-Zip and retry."
+        ),
         Text.ERR_UNSUPPORTED_FORMAT: "Unsupported archive format: {suffix}",
         Text.ERR_WRONG_PASSWORD: "Incorrect password. Please try again.",
         Text.ERR_EXTRACT_FAILED: "Failed to extract: {archive}\n{exc}",

@@ -18,6 +18,8 @@
 
 pip install py7zr rarfile pyzipper Send2Trash tkinterdnd2 Pillow
 
+RAR 解压依赖随程序分发的 `bin/UnRAR.exe`（rarfile 库需调用外部 unrar 工具；打包时通过 `Civ5ModInstaller.spec` 的 `binaries` 嵌入 exe，用户无需安装 WinRAR/7-Zip）。找不到工具时会依次回退：程序内嵌 UnRAR.exe → 系统 PATH → 本机 WinRAR → 7-Zip → Windows 自带 tar.exe。
+
 ## Command:
 python -m PyInstaller Civ5ModInstaller.spec --noconfirm
 

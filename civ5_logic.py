@@ -10,6 +10,7 @@ import lzma
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import zipfile
@@ -50,12 +51,97 @@ def _ensure_libs():
         rarfile = _m
     except ImportError:
         pass
+    if rarfile is not None:
+        _configure_rarfile_tool()
     try:
         from send2trash import send2trash as _m
         send2trash = _m
     except ImportError:
         pass
     _ByteProgressCallback = _build_7z_callback_class()
+
+
+def _rar_tool_candidates():
+    """Yield possible locations of the bundled UnRAR.exe."""
+    # Frozen onefile build: PyInstaller unpacks bundled files to _MEIPASS.
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        yield Path(base) / "UnRAR.exe"
+    # Source tree / onedir build: bin/ next to this module or the exe.
+    here = Path(__file__).resolve().parent
+    yield here / "bin" / "UnRAR.exe"
+    exe_dir = Path(sys.executable).resolve().parent
+    yield exe_dir / "UnRAR.exe"
+    yield exe_dir / "bin" / "UnRAR.exe"
+
+
+def _configure_rarfile_tool():
+    """Point rarfile at a working external RAR tool.
+
+    rarfile cannot decompress RAR streams in pure Python; it shells out
+    to unrar / 7z / bsdtar and only searches PATH. A machine without
+    such a tool fails with "Cannot find working tool", so the app
+    ships its own UnRAR.exe and falls back to any locally installed
+    WinRAR / 7-Zip / bsdtar when the bundled copy is unavailable.
+    """
+    if rarfile is None:
+        return
+    try:
+        if shutil.which("unrar") or shutil.which("unrar.exe"):
+            return  # rarfile finds a tool on PATH by itself
+
+        # 1) bundled UnRAR.exe (frozen _MEIPASS / source bin dir)
+        for cand in _rar_tool_candidates():
+            if cand.is_file():
+                rarfile.UNRAR_TOOL = str(cand)
+                return
+
+        # 2) WinRAR in standard install dirs (any drive via registry)
+        winrar_paths = []
+        for env in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+            root = os.environ.get(env)
+            if root:
+                winrar_paths.append(Path(root) / "WinRAR" / "UnRAR.exe")
+        try:
+            import winreg
+
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(
+                        hive,
+                        r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+                        r"\App Paths\WinRAR.exe",
+                    ) as key:
+                        exe_path, _ = winreg.QueryValueEx(key, None)
+                        if exe_path:
+                            winrar_paths.append(
+                                Path(exe_path).with_name("UnRAR.exe")
+                            )
+                except OSError:
+                    pass
+        except ImportError:
+            pass  # not Windows
+        for cand in winrar_paths:
+            if cand.is_file():
+                rarfile.UNRAR_TOOL = str(cand)
+                return
+
+        # 3) 7-Zip (rarfile's 7z backend)
+        for env in ("ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"):
+            root = os.environ.get(env)
+            if root:
+                cand = Path(root) / "7-Zip" / "7z.exe"
+                if cand.is_file():
+                    rarfile.SEVENZIP_TOOL = str(cand)
+                    return
+
+        # 4) Windows 10+ ships bsdtar as tar.exe
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        tar = Path(system_root) / "System32" / "tar.exe"
+        if tar.is_file():
+            rarfile.BSDTAR_TOOL = str(tar)
+    except Exception:
+        pass  # best effort; rarfile raises a clear error if no tool
 
 
 def lib_available(name: str) -> bool:
@@ -498,6 +584,15 @@ def extract_archive(
             raise
 
         except Exception as exc:
+
+            _rar_cannot_exec = getattr(rarfile, "RarCannotExec", None)
+            if (
+                _rar_cannot_exec is not None
+                and isinstance(exc, _rar_cannot_exec)
+            ):
+                raise ModInstallError(
+                    t(Text.ERR_RAR_TOOL_MISSING)
+                ) from exc
 
             if is_password_error(exc, encrypted, password_supplied):
 

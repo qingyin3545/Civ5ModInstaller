@@ -4,7 +4,7 @@ datas = [('srcImg/SP_Atlas_2.png', 'srcImg'), ('srcImg/Icon.ico', 'srcImg')]
 a = Analysis(
     ['civ5_mod_installer.py'],
     pathex=[],
-    binaries=[],
+    binaries=[('bin/UnRAR.exe', '.')],
     datas=datas,
     hiddenimports=[],
     hookspath=[],
