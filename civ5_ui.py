@@ -3345,8 +3345,12 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             yscrollcommand=scrollbar.set
         )
 
-        self.archive_list.drop_target_register(DND_FILES)
-        self.archive_list.dnd_bind("<<Drop>>", self.on_archive_drop)
+        # Register the whole window as the drop target (not just the list
+        # box) so archives can be dropped anywhere on the UI. Tk virtual
+        # events bubble, so a single binding on the toplevel handles drops
+        # over every child widget exactly once.
+        self.drop_target_register(DND_FILES)
+        self.dnd_bind("<<Drop>>", self.on_archive_drop)
 
         archive_field.pack(
             side="left",
