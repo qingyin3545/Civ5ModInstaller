@@ -19,25 +19,59 @@ from pathlib import Path, PurePosixPath
 from dataclasses import dataclass
 from typing import Callable
 
-try:
-    import py7zr
-except ImportError:
-    py7zr = None
+# Optional archive libraries are loaded on first use, not at startup,
+# to keep launch fast. Until then they are None; _ensure_libs() fills
+# them in before any extraction / deletion / dependency check.
+py7zr = None
+pyzipper = None
+rarfile = None
+send2trash = None
+_libs_loaded = False
+_ByteProgressCallback = None
 
-try:
-    import pyzipper
-except ImportError:
-    pyzipper = None
+def _ensure_libs():
+    global _libs_loaded, py7zr, pyzipper, rarfile, send2trash
+    global _ByteProgressCallback
+    if _libs_loaded:
+        return
+    _libs_loaded = True
+    try:
+        import py7zr as _m
+        py7zr = _m
+    except ImportError:
+        pass
+    try:
+        import pyzipper as _m
+        pyzipper = _m
+    except ImportError:
+        pass
+    try:
+        import rarfile as _m
+        rarfile = _m
+    except ImportError:
+        pass
+    try:
+        from send2trash import send2trash as _m
+        send2trash = _m
+    except ImportError:
+        pass
+    _ByteProgressCallback = _build_7z_callback_class()
 
-try:
-    import rarfile
-except ImportError:
-    rarfile = None
 
-try:
-    from send2trash import send2trash
-except ImportError:
-    send2trash = None
+def lib_available(name: str) -> bool:
+    """Return whether an optional archive library is importable.
+
+    The heavy libraries are loaded lazily; calling this triggers that
+    one-time load so callers (e.g. the UI dependency check) see the
+    real availability instead of the pre-load None placeholders.
+    """
+    _ensure_libs()
+    return {
+        "py7zr": py7zr,
+        "pyzipper": pyzipper,
+        "rarfile": rarfile,
+        "send2trash": send2trash,
+    }.get(name) is not None
 
 from civ5_config import (
     ARCHIVE_SUFFIXES,
@@ -135,6 +169,7 @@ def is_password_error(
     password_supplied: bool
 ) -> bool:
 
+    _ensure_libs()
     if py7zr is not None:
         if isinstance(exc, py7zr.PasswordRequired):
             return True
@@ -219,9 +254,6 @@ def _build_7z_callback_class():
     return ByteProgressCallback
 
 
-_ByteProgressCallback = _build_7z_callback_class()
-
-
 def extract_archive(
     archive: Path,
     destination: Path,
@@ -235,6 +267,7 @@ def extract_archive(
     written, so callers can show real byte-based progress.
     """
 
+    _ensure_libs()
     suffix = archive.suffix.lower()
     password = None
     password_supplied = False
@@ -1278,6 +1311,8 @@ def find_conflicts(
 
 
 def move_to_recycle_bin(path: Path):
+
+    _ensure_libs()
 
     if send2trash is None:
 

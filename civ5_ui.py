@@ -32,26 +32,6 @@ except ImportError:
     ImageFont = None
     ImageTk = None
 
-try:
-    import py7zr
-except ImportError:
-    py7zr = None
-
-try:
-    import pyzipper
-except ImportError:
-    pyzipper = None
-
-try:
-    import rarfile
-except ImportError:
-    rarfile = None
-
-try:
-    from send2trash import send2trash
-except ImportError:
-    send2trash = None
-
 from civ5_config import (
     APP_VERSION,
     DEFAULT_OUTPUT_DIR,
@@ -127,6 +107,7 @@ from civ5_logic import (
     find_conflicts,
     move_to_recycle_bin,
     install_archives,
+    lib_available,
 )
 
 
@@ -3905,7 +3886,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         output = Path(output_path).expanduser()
 
-        if send2trash is None:
+        if not lib_available("send2trash"):
 
             self.show_completion_dialog(
                 t(Text.TITLE_MISSING_DEP),
@@ -3918,7 +3899,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         selected_archives = list(self.archive_paths)
 
         if any(p.suffix.lower() == ".7z" for p in selected_archives):
-            if py7zr is None:
+            if not lib_available("py7zr"):
                 self.show_completion_dialog(
                     t(Text.TITLE_MISSING_DEP),
                     t(Text.MSG_7Z_MISSING, cmd="pip install py7zr")
@@ -3926,7 +3907,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 return
 
         if any(p.suffix.lower() == ".rar" for p in selected_archives):
-            if rarfile is None:
+            if not lib_available("rarfile"):
                 self.show_completion_dialog(
                     t(Text.TITLE_MISSING_DEP),
                     t(Text.MSG_RAR_MISSING, cmd="pip install rarfile")
