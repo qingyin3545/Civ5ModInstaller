@@ -1892,17 +1892,19 @@ class ArchivePasswordDialog(tk.Toplevel):
         buttons = ttk.Frame(container)
         buttons.pack(fill="x", pady=(14, 0))
 
-        DecoButton(
-            buttons,
-            text=t(Text.BTN_CANCEL),
-            command=self.on_cancel
-        ).pack(side="right")
-
+        # pack side="right": later widgets appear further left, so the
+        # continue button stays at the far right.
         DecoButton(
             buttons,
             text=t(Text.BTN_CONTINUE),
             command=self.on_continue,
             primary=True
+        ).pack(side="right")
+
+        DecoButton(
+            buttons,
+            text=t(Text.BTN_CANCEL),
+            command=self.on_cancel
         ).pack(side="right", padx=(0, 8))
 
         self.protocol("WM_DELETE_WINDOW", self.on_cancel)
@@ -1958,6 +1960,7 @@ class ConflictDialog(tk.Toplevel):
         # the Art Deco styling and centered geometry are applied.
         self.withdraw()
 
+        self._parent = parent
         self.result = False
 
         self.title(t(Text.CONFLICT_TITLE))
@@ -2058,16 +2061,35 @@ class ConflictDialog(tk.Toplevel):
 
         text.configure(state="disabled")
 
-        # Only one action button.
+        action_frame = ttk.Frame(container)
+        action_frame.pack(fill="x", pady=(12, 0))
+
+        def open_output():
+            directory = Path(self._parent.output_var.get())
+            self._parent.open_output_directory(directory)
+
+        # pack side="right": later widgets appear further left, so this
+        # open-output button sits to the left of the continue button.
         DecoButton(
-            container,
+            action_frame,
             text=t(Text.BTN_CONTINUE),
             command=self.on_continue,
             primary=True,
             font_size=14,
             bold=True
         ).pack(
-            pady=(12, 0)
+            side="right"
+        )
+
+        DecoButton(
+            action_frame,
+            text=t(Text.BTN_OPEN_OUTPUT),
+            command=open_output,
+            font_size=14,
+            bold=True
+        ).pack(
+            side="right",
+            padx=(0, 8)
         )
 
         self.protocol(
