@@ -448,7 +448,9 @@ def extract_archive(
                         password_supplied = True
                         continue
 
-                    for item in rf.infolist():
+                    items = rf.infolist()
+
+                    for item in items:
                         safe_member_path(destination, item.filename)
 
                     total_bytes = sum(

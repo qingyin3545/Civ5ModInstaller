@@ -1,6 +1,7 @@
 __pycache__/
 build/
 dist/
+.workbuddy/
 *.spec
 !Civ5ModInstaller.spec
 Civ5ModInstaller.ini
