@@ -9,6 +9,7 @@ import lzma
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import queue
@@ -2709,6 +2710,12 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         # also appear centered on screen instead of following the WM slot.
         center_window(self)
         self.deiconify()
+
+        # Windows passes files dropped onto the .exe icon as command-line
+        # arguments. Seed the archive list from them so dragging archives
+        # onto the executable behaves like dropping onto the window.
+        if len(sys.argv) > 1:
+            self.add_archive_paths(sys.argv[1:])
 
         self._queue_after_id = None
 
