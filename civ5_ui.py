@@ -1018,6 +1018,93 @@ def _windows_window_handle(window):
         return None
 
 
+# hwnd -> (kept WNDPROC callback ref, original WNDPROC value). Keeping the
+# callback alive is required: Windows calls back into it by raw pointer, so a
+# garbage-collected Python callback would crash the process.
+_WORKAREA_SUBCLASS = {}
+
+
+def _limit_maximize_to_workarea(window):
+    """Make native maximize fill the work area, leaving the taskbar visible.
+
+    With WS_THICKFRAME removed, Windows maximizes a borderless window across
+    the whole screen and covers the taskbar. Subclass the window procedure and
+    report the work-area rectangle for WM_GETMINMAXINFO so SW_MAXIMIZE behaves
+    like a normal application window.
+    """
+    hwnd = _windows_window_handle(window)
+    if hwnd is None or hwnd in _WORKAREA_SUBCLASS:
+        return
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        GWL_WNDPROC = -4
+        WM_GETMINMAXINFO = 0x0024
+        SPI_GETWORKAREA = 0x0030
+
+        user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_longlong
+        user32.SetWindowLongPtrW.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_longlong
+        ]
+        user32.SetWindowLongPtrW.restype = ctypes.c_longlong
+        user32.CallWindowProcW.argtypes = [
+            ctypes.c_longlong, ctypes.c_void_p, ctypes.c_uint,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        user32.CallWindowProcW.restype = ctypes.c_longlong
+        user32.SystemParametersInfoW.argtypes = [
+            ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint
+        ]
+        user32.SystemParametersInfoW.restype = ctypes.c_bool
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        class MINMAXINFO(ctypes.Structure):
+            _fields_ = [
+                ("ptReserved", POINT),
+                ("ptMaxSize", POINT),
+                ("ptMaxPosition", POINT),
+                ("ptMinTrackSize", POINT),
+                ("ptMaxTrackSize", POINT),
+            ]
+
+        WNDPROC = ctypes.WINFUNCTYPE(
+            ctypes.c_longlong, ctypes.c_void_p, ctypes.c_uint,
+            ctypes.c_void_p, ctypes.c_void_p,
+        )
+
+        old_proc = user32.GetWindowLongPtrW(hwnd, GWL_WNDPROC)
+        state = {"old": old_proc}
+
+        def wndproc(h, msg, wp, lp):
+            try:
+                if msg == WM_GETMINMAXINFO and lp:
+                    area = wintypes.RECT()
+                    if user32.SystemParametersInfoW(
+                        SPI_GETWORKAREA, 0, ctypes.byref(area), 0
+                    ):
+                        mmi = ctypes.cast(lp, ctypes.POINTER(MINMAXINFO)).contents
+                        mmi.ptMaxPosition.x = area.left
+                        mmi.ptMaxPosition.y = area.top
+                        mmi.ptMaxSize.x = area.right - area.left
+                        mmi.ptMaxSize.y = area.bottom - area.top
+                        return 0
+            except Exception:
+                pass
+            return user32.CallWindowProcW(state["old"], h, msg, wp, lp)
+
+        new_proc = WNDPROC(wndproc)
+        user32.SetWindowLongPtrW(
+            hwnd, GWL_WNDPROC, ctypes.cast(new_proc, ctypes.c_void_p).value
+        )
+        _WORKAREA_SUBCLASS[hwnd] = (new_proc, old_proc)
+    except Exception:
+        pass
+
+
 def _strip_native_chrome(window):
     """Remove the native caption/border via Win32 but keep a normal
     top-level window, so Windows still gives us a taskbar icon.
@@ -1973,6 +2060,7 @@ def apply_custom_titlebar(
         "<Map>",
         lambda event: (
             _strip_native_chrome(window),
+            _limit_maximize_to_workarea(window),
             _set_window_icon(window),
             _apply_rounded_corners(window)
         ),
