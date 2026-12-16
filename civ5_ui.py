@@ -3380,15 +3380,28 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         if retry_callback is not None:
 
+            directory = output_dir or Path(self.output_var.get())
+
             def retry():
                 dialog.destroy()
                 self.after_idle(retry_callback)
 
+            def open_output():
+                self.open_output_directory(directory)
+
+            # pack side="right": later widgets appear further left, so this
+            # opens-to-folder button sits to the left of the retry button.
             DecoButton(
                 buttons,
                 text=t(Text.BTN_RETRY),
                 command=retry
             ).pack(side="right")
+
+            DecoButton(
+                buttons,
+                text=t(Text.BTN_OPEN_OUTPUT),
+                command=open_output
+            ).pack(side="right", padx=(0, 8))
 
         elif root_warnings:
 
