@@ -1600,7 +1600,7 @@ def _add_language_button(bar, window):
         popup_x = button.winfo_rootx() - 1
         popup_y = button.winfo_rooty() + button.winfo_height() + 2
         popup.geometry("+{}+{}".format(popup_x, popup_y))
-        popup.deiconify()
+        reveal_when_painted(popup)
         popup.lift()
 
     def refresh_button():
@@ -1822,7 +1822,7 @@ def _add_menu_button(bar, window, save_var):
         popup_x = button.winfo_rootx() - 1
         popup_y = button.winfo_rooty() + button.winfo_height() + 2
         popup.geometry("+{}+{}".format(popup_x, popup_y))
-        popup.deiconify()
+        reveal_when_painted(popup)
         popup.lift()
 
     def refresh_text():
@@ -2046,6 +2046,26 @@ def center_window(window, parent=None):
             pass
 
     window.after_idle(re_center)
+
+
+def reveal_when_painted(window):
+    """Map ``window`` only after all of its widgets are painted.
+
+    Windows draws a default frame at map time. Keeping the window fully
+    transparent until the first complete paint lets dialogs and menus appear
+    as one finished surface instead of flashing and painting control by
+    control.
+    """
+    try:
+        window.attributes("-alpha", 0.0)
+    except tk.TclError:
+        pass
+    window.deiconify()
+    window.update()
+    try:
+        window.attributes("-alpha", 1.0)
+    except tk.TclError:
+        pass
 
 
 def apply_custom_titlebar(
@@ -2435,7 +2455,7 @@ class ArchivePasswordDialog(tk.Toplevel):
         self.bind("<Return>", lambda _event: self.on_continue())
 
         center_window(self, parent)
-        self.deiconify()
+        reveal_when_painted(self)
         self.lift()
         self.focus_force()
 
@@ -2626,7 +2646,7 @@ class ConflictDialog(tk.Toplevel):
         )
 
         center_window(self, parent)
-        self.deiconify()
+        reveal_when_painted(self)
         self.lift()
         self.focus_force()
 
@@ -2718,7 +2738,9 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         # Center the main window first; modal dialogs centered on it will then
         # also appear centered on screen instead of following the WM slot.
         center_window(self)
-        self.deiconify()
+        # Paint everything before revealing, so the white frame Windows draws
+        # at map time stays invisible.
+        reveal_when_painted(self)
 
         # Windows passes files dropped onto the .exe icon as command-line
         # arguments. Seed the archive list from them so dragging archives
@@ -2811,7 +2833,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         center_window(dialog, self)
-        dialog.deiconify()
+        reveal_when_painted(dialog)
         dialog.lift()
         dialog.grab_set()
         keep_modal_visible(dialog)
@@ -2965,7 +2987,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             self,
             highlightthickness=0,
             bd=0,
-            bg="#F0F0F0"
+            bg=COLOR_BG
         )
 
         self.background_canvas.pack(
@@ -3106,7 +3128,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             parent,
             highlightthickness=0,
             bd=0,
-            bg="#F0F0F0"
+            bg=COLOR_BG
         )
 
         container.pack(**pack_options)
@@ -4075,7 +4097,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         center_window(dialog, self)
 
-        dialog.deiconify()
+        reveal_when_painted(dialog)
         dialog.lift()
         dialog.grab_set()
         keep_modal_visible(dialog)
