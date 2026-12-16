@@ -72,6 +72,9 @@ from civ5_config import (
 )
 
 from civ5_i18n import Language, Text, get_language, set_language, t
+from civ5_preferences import (
+    delete_preferences, get_config_path, load_preferences, save_preferences
+)
 
 
 _I18N_REFRESHERS: list[Callable[[], None]] = []
@@ -1377,6 +1380,214 @@ def _add_language_button(bar, window):
     return button
 
 
+_MENU_IMAGES: dict[str, object] = {}
+
+
+def _menu_button_images():
+    """Return cached three-state images for the hamburger menu button."""
+    if _MENU_IMAGES:
+        return _MENU_IMAGES if Image is not None else None
+    if Image is None:
+        return None
+    _MENU_IMAGES.update({
+        "normal": _make_title_button_image("menu", None, COLOR_GOLD),
+        "hover": _make_title_button_image("menu", COLOR_GOLD, COLOR_BG),
+        "pressed": _make_title_button_image("menu", COLOR_GOLD_PRESSED, COLOR_BG),
+    })
+    return _MENU_IMAGES
+
+
+def _add_menu_button(bar, window, save_var):
+    """Hamburger button whose hover menu toggles ini persistence."""
+    images = _menu_button_images()
+
+    if images is None:
+        button = tk.Button(
+            bar, text="\u2261", command=None,
+            bg=COLOR_PANEL, fg=COLOR_GOLD,
+            activebackground=COLOR_GOLD, activeforeground=COLOR_BG,
+            bd=0, relief="flat", width=3, cursor="hand2", font=FONT_UI
+        )
+
+        def show_normal():
+            button.configure(bg=COLOR_PANEL, fg=COLOR_GOLD)
+
+        def show_hover():
+            button.configure(bg=COLOR_GOLD, fg=COLOR_BG)
+    else:
+        button = tk.Canvas(
+            bar, width=46, height=35,
+            bg=COLOR_PANEL, highlightthickness=0, bd=0, cursor="hand2"
+        )
+        image_item = button.create_image(0, 0, image=images["normal"], anchor="nw")
+
+        def show_normal():
+            button.itemconfigure(image_item, image=images["normal"])
+
+        def show_hover():
+            button.itemconfigure(image_item, image=images["hover"])
+
+    state = {"popup": None, "hovered": False, "close_after": None,
+             "canvas": None, "text_item": None}
+
+    def cancel_close():
+        after_id = state["close_after"]
+        if after_id is not None:
+            try:
+                button.after_cancel(after_id)
+            except tk.TclError:
+                pass
+            state["close_after"] = None
+
+    def close_menu(_event=None):
+        cancel_close()
+        popup = state["popup"]
+        state["popup"] = None
+        state["canvas"] = None
+        state["text_item"] = None
+        if popup is not None and popup.winfo_exists():
+            try:
+                if popup.grab_current() == popup:
+                    popup.grab_release()
+            except tk.TclError:
+                pass
+            popup.destroy()
+        state["hovered"] = False
+        show_normal()
+
+    def schedule_close():
+        cancel_close()
+        state["close_after"] = button.after(220, close_menu)
+
+    def redraw_check(canvas, box_item, tick_items, text_item, highlighted):
+        canvas.itemconfigure(box_item, outline=COLOR_BG if highlighted else COLOR_GOLD)
+        for item in tick_items:
+            canvas.itemconfigure(item, fill=COLOR_BG if highlighted else COLOR_GOLD)
+        canvas.itemconfigure(text_item, fill=COLOR_BG if highlighted else COLOR_TEXT)
+
+    def toggle():
+        save_var.set(not save_var.get())
+        popup = state["popup"]
+        if popup is not None and popup.winfo_exists():
+            popup.event_generate("<<RefreshCheck>>")
+
+    def show_menu(_event=None):
+        if state["popup"] is not None and state["popup"].winfo_exists():
+            cancel_close()
+            return
+
+        popup = tk.Toplevel(window)
+        state["popup"] = popup
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+
+        width = 140
+        row_height = 40
+        pad = 6
+        height = pad * 2 + row_height
+
+        canvas = tk.Canvas(
+            popup, width=width, height=height,
+            bg=COLOR_PANEL, highlightthickness=0, bd=0
+        )
+        canvas.pack()
+
+        bg_image = _make_lang_popup_image(
+            width, height, COLOR_PANEL, COLOR_GOLD, 6, 1
+        )
+        if bg_image is not None:
+            canvas.create_image(0, 0, image=bg_image, anchor="nw")
+
+        hover_image = _make_lang_popup_image(
+            width - 12, row_height - 4, COLOR_GOLD, None, 4, 0
+        )
+        hover_item = None
+        if hover_image is not None:
+            hover_item = canvas.create_image(
+                6, pad + 2, image=hover_image, anchor="nw", state="hidden"
+            )
+
+        top = pad
+        centre = top + row_height // 2
+        box = 16
+        box_item = canvas.create_rectangle(
+            12, centre - box // 2, 12 + box, centre + box // 2,
+            outline=COLOR_GOLD, width=1
+        )
+        tick_items = (
+            canvas.create_line(
+                16, centre, 19, centre + 4,
+                fill=COLOR_GOLD, width=2, state="hidden"
+            ),
+            canvas.create_line(
+                19, centre + 4, 25, centre - 4,
+                fill=COLOR_GOLD, width=2, state="hidden"
+            ),
+        )
+        state["canvas"] = canvas
+        text_item = canvas.create_text(
+            40, centre, anchor="w", text=t(Text.MENU_SAVE_CONFIG),
+            fill=COLOR_TEXT, font=FONT_UI
+        )
+        state["text_item"] = text_item
+
+        def apply_check():
+            checked = bool(save_var.get())
+            for item in tick_items:
+                canvas.itemconfigure(item, state="normal" if checked else "hidden")
+            highlighted = canvas.itemcget(hover_item, "state") == "normal" \
+                if hover_item is not None else False
+            redraw_check(canvas, box_item, tick_items, text_item, highlighted)
+
+        apply_check()
+        popup.bind("<<RefreshCheck>>", lambda _e: apply_check())
+
+        def set_highlight(on):
+            if hover_item is not None:
+                canvas.itemconfigure(hover_item, state="normal" if on else "hidden")
+            redraw_check(canvas, box_item, tick_items, text_item, on)
+
+        popup.bind("<Enter>", lambda _e: (cancel_close(), set_highlight(True)))
+        popup.bind("<Leave>", lambda _e: (set_highlight(False), schedule_close()))
+        popup.bind("<ButtonPress-1>", lambda _e: (toggle(), set_highlight(True)))
+
+        popup.update_idletasks()
+        popup_x = button.winfo_rootx() - 1
+        popup_y = button.winfo_rooty() + button.winfo_height() + 2
+        popup.geometry("+{}+{}".format(popup_x, popup_y))
+        popup.deiconify()
+        popup.lift()
+
+    def refresh_text():
+        canvas = state["canvas"]
+        text_item = state["text_item"]
+        if canvas is None or text_item is None:
+            return
+        try:
+            if canvas.winfo_exists():
+                canvas.itemconfigure(text_item, text=t(Text.MENU_SAVE_CONFIG))
+        except tk.TclError:
+            pass
+
+    register_i18n_refresh(refresh_text)
+
+    def on_enter(_event):
+        state["hovered"] = True
+        show_hover()
+        show_menu()
+
+    def on_leave(_event):
+        state["hovered"] = False
+        show_normal()
+        schedule_close()
+
+    button.bind("<Enter>", on_enter)
+    button.bind("<Leave>", on_leave)
+    button.pack(side="right", fill="y")
+    return button
+
+
 def _make_title_button_image(kind, bg, fg, width=46, height=35):
     """Render a title-bar glyph with soft, rounded strokes."""
     if Image is None:
@@ -1398,7 +1609,17 @@ def _make_title_button_image(kind, bg, fg, width=46, height=35):
     r = 5 * scale
     stroke = 2 * scale
 
-    if kind == "min":
+    if kind == "menu":
+        # Three equal-length strokes with soft, rounded ends.
+        half = 7 * scale
+        gap = 5 * scale
+        for dy in (-gap, 0, gap):
+            draw.rounded_rectangle(
+                (cx - half, cy + dy - stroke // 2,
+                 cx + half, cy + dy + stroke // 2),
+                radius=stroke // 2, fill=fg
+            )
+    elif kind == "min":
         # A filled rounded rectangle gives clean rounded ends without the
         # tiny dots that separately drawn end caps leave after downscaling.
         draw.rounded_rectangle(
@@ -1527,7 +1748,9 @@ def apply_custom_titlebar(
     close_command=None,
     title_key=None,
     title_kwargs=None,
-    show_language_button: bool = False
+    show_language_button: bool = False,
+    show_menu_button: bool = False,
+    menu_save_var=None
 ):
     """Replace the native title bar with a dark/gold Art Deco one."""
 
@@ -1753,6 +1976,9 @@ def apply_custom_titlebar(
         side="right",
         fill="y"
     )
+
+    if show_menu_button:
+        _add_menu_button(bar, window, menu_save_var)
 
     if show_language_button:
         _add_language_button(bar, window)
@@ -2140,6 +2366,13 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         # geometry are ready to avoid a brief flash at the screen corner.
         self.withdraw()
 
+        # Load optional saved preferences before any UI text is created so
+        # the saved language and output directory apply to the first render.
+        self._preferences = load_preferences()
+        if self._preferences.language is not None:
+            set_language(self._preferences.language)
+        self.save_config_var = tk.BooleanVar(value=self._preferences.exists)
+
         self._setup_styles()
 
         apply_custom_titlebar(
@@ -2147,10 +2380,12 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             t(Text.APP_TITLE, version=APP_VERSION),
             resizable=True,
             min_size=(680, 560),
-            close_command=self.destroy,
+            close_command=self.on_close,
             title_key=Text.APP_TITLE,
             title_kwargs={"version": APP_VERSION},
-            show_language_button=True
+            show_language_button=True,
+            show_menu_button=True,
+            menu_save_var=self.save_config_var
         )
 
         self.title(t(Text.APP_TITLE, version=APP_VERSION))
@@ -2161,9 +2396,12 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         self.archive_paths = []
 
-        self.output_var = tk.StringVar(
-            value=str(DEFAULT_OUTPUT_DIR)
+        initial_output = (
+            self._preferences.output_dir
+            if self._preferences.output_dir is not None
+            else str(DEFAULT_OUTPUT_DIR)
         )
+        self.output_var = tk.StringVar(value=initial_output)
 
         self.status_var = tk.StringVar(
             value=t(Text.STATUS_INITIAL)
@@ -2182,6 +2420,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         self._queue_after_id = None
 
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
         self.bind(
             "<Destroy>",
             lambda event: self._cancel_queue_timer()
@@ -2203,6 +2442,73 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             pass
 
         self._queue_after_id = None
+
+    # --------------------------------------------------------
+    # Configuration persistence
+    # --------------------------------------------------------
+
+    def on_close(self):
+        """Persist preferences when opted in, otherwise drop a stale ini."""
+        path = get_config_path()
+        if self.save_config_var.get():
+            try:
+                save_preferences(get_language(), self.output_var.get())
+            except Exception as exc:
+                self.show_config_error(
+                    t(Text.CONFIG_SAVE_FAIL_TITLE),
+                    t(Text.CONFIG_SAVE_FAIL_MSG, path=str(path), error=str(exc))
+                )
+        else:
+            try:
+                delete_preferences()
+            except Exception as exc:
+                self.show_config_error(
+                    t(Text.CONFIG_DELETE_FAIL_TITLE),
+                    t(Text.CONFIG_DELETE_FAIL_MSG, path=str(path), error=str(exc))
+                )
+        self.destroy()
+
+    def show_config_error(self, title, message):
+        """Show an Art Deco dialog when a config file operation fails."""
+        dialog = tk.Toplevel(self)
+        dialog.withdraw()
+        dialog.title(title)
+        dialog.configure(bg=COLOR_PANEL)
+        dialog.resizable(False, False)
+        dialog.transient(self)
+
+        apply_custom_titlebar(
+            dialog,
+            title
+        )
+
+        container = ttk.Frame(dialog, padding=20)
+        container.pack(fill="both", expand=True)
+
+        ttk.Label(
+            container,
+            text=message,
+            wraplength=420,
+            justify="left"
+        ).pack(fill="x")
+
+        buttons = ttk.Frame(container)
+        buttons.pack(fill="x", pady=(16, 0))
+        DecoButton(
+            buttons,
+            text=t(Text.BTN_OK),
+            command=dialog.destroy,
+            primary=True
+        ).pack(side="right")
+
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        center_window(dialog, self)
+        dialog.deiconify()
+        dialog.lift()
+        dialog.grab_set()
+        keep_modal_visible(dialog)
+        dialog.focus_set()
+        self.wait_window(dialog)
 
     # --------------------------------------------------------
     # Art Deco theme

@@ -30,6 +30,12 @@ class Text(str, Enum):
     APP_TITLE = "app_title"
     LANG_MENU_ZH = "lang_menu_zh"
     LANG_MENU_EN = "lang_menu_en"
+    MENU_TITLE = "menu_title"
+    MENU_SAVE_CONFIG = "menu_save_config"
+    CONFIG_SAVE_FAIL_TITLE = "config_save_fail_title"
+    CONFIG_SAVE_FAIL_MSG = "config_save_fail_msg"
+    CONFIG_DELETE_FAIL_TITLE = "config_delete_fail_title"
+    CONFIG_DELETE_FAIL_MSG = "config_delete_fail_msg"
 
     # ---- Main window -------------------------------------------------
     BAND_TITLE = "band_title"
@@ -173,6 +179,18 @@ _TRANSLATIONS = {
         Text.APP_TITLE: "Civ5 模组包安装器 {version} --By Qingyin3545",
         Text.LANG_MENU_ZH: "中文",
         Text.LANG_MENU_EN: "English",
+        Text.MENU_TITLE: "设置",
+        Text.MENU_SAVE_CONFIG: "保存配置",
+        Text.CONFIG_SAVE_FAIL_TITLE: "保存配置失败",
+        Text.CONFIG_SAVE_FAIL_MSG: (
+            "无法保存配置文件："
+            "\n{path}\n\n{error}"
+        ),
+        Text.CONFIG_DELETE_FAIL_TITLE: "删除配置失败",
+        Text.CONFIG_DELETE_FAIL_MSG: (
+            "无法删除配置文件："
+            "\n{path}\n\n{error}"
+        ),
 
         Text.BAND_TITLE: "CIVILIZATION V  ·  模组安装器",
         Text.BAND_SUBTITLE: "SUPER POWER  ·  MOD ARCHIVE INSTALLER",
@@ -352,6 +370,18 @@ _TRANSLATIONS = {
         Text.APP_TITLE: "Civ5 Mod Installer {version} --By Qingyin3545",
         Text.LANG_MENU_ZH: "Chinese",
         Text.LANG_MENU_EN: "English",
+        Text.MENU_TITLE: "Settings",
+        Text.MENU_SAVE_CONFIG: "Save config",
+        Text.CONFIG_SAVE_FAIL_TITLE: "Failed to save configuration",
+        Text.CONFIG_SAVE_FAIL_MSG: (
+            "Could not save the configuration file:"
+            "\n{path}\n\n{error}"
+        ),
+        Text.CONFIG_DELETE_FAIL_TITLE: "Failed to delete configuration",
+        Text.CONFIG_DELETE_FAIL_MSG: (
+            "Could not delete the configuration file:"
+            "\n{path}\n\n{error}"
+        ),
 
         Text.BAND_TITLE: "CIVILIZATION V  ·  MOD INSTALLER",
         Text.BAND_SUBTITLE: "SUPER POWER  ·  MOD ARCHIVE INSTALLER",
