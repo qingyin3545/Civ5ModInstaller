@@ -6,7 +6,7 @@ Configuration constants for the Civ5 Mod Archive Installer.
 from pathlib import Path
 
 
-APP_VERSION = "v3.3"
+APP_VERSION = "v3.4"
 
 # Default UI language: "zh" (Chinese) or "en" (English).
 # The choice is not persisted; this value is used on every launch.
