@@ -80,6 +80,21 @@ from civ5_preferences import (
 _I18N_REFRESHERS: list[Callable[[], None]] = []
 
 
+# Only one titlebar dropdown may be open at a time.
+_MENU_CLOSE_HANDLERS: dict[str, Callable[[], None]] = {}
+
+
+def close_other_title_menus(active_key: str) -> None:
+    """Close the other titlebar dropdown before opening a new one."""
+    for key, handler in list(_MENU_CLOSE_HANDLERS.items()):
+        if key == active_key:
+            continue
+        try:
+            handler()
+        except tk.TclError:
+            pass
+
+
 def register_i18n_refresh(callback: Callable[[], None]) -> None:
     """Register a callable that reapplies translated text to a widget."""
     _I18N_REFRESHERS.append(callback)
@@ -1189,7 +1204,10 @@ def _add_language_button(bar, window):
     icon_item = button.create_image(
         23, 17, image=_make_flag_image(get_language())
     )
-    state = {"popup": None, "hovered": False, "pressed": False}
+    state = {
+        "popup": None, "hovered": False, "pressed": False,
+        "close_after": None,
+    }
 
     def show_normal():
         button.configure(bg=COLOR_PANEL)
@@ -1200,19 +1218,32 @@ def _add_language_button(bar, window):
     def show_pressed():
         button.configure(bg=COLOR_GOLD_PRESSED)
 
+    def cancel_close():
+        after_id = state["close_after"]
+        if after_id is not None:
+            try:
+                button.after_cancel(after_id)
+            except tk.TclError:
+                pass
+            state["close_after"] = None
+
     def close_menu(_event=None):
+        cancel_close()
         popup = state["popup"]
         state["popup"] = None
         if popup is not None and popup.winfo_exists():
-            try:
-                if popup.grab_current() == popup:
-                    popup.grab_release()
-            except tk.TclError:
-                pass
             popup.destroy()
-        state["hovered"] = False
         state["pressed"] = False
-        show_normal()
+        if state["hovered"]:
+            show_hover()
+        else:
+            show_normal()
+
+    _MENU_CLOSE_HANDLERS["language"] = close_menu
+
+    def schedule_close():
+        cancel_close()
+        state["close_after"] = button.after(220, close_menu)
 
     def choose(language):
         close_menu()
@@ -1226,10 +1257,10 @@ def _add_language_button(bar, window):
         )
 
     def show_menu(_event=None):
+        close_other_title_menus("language")
         if state["popup"] is not None and state["popup"].winfo_exists():
-            close_menu()
+            cancel_close()
             return
-        show_hover()
 
         popup = tk.Toplevel(window)
         state["popup"] = popup
@@ -1324,7 +1355,8 @@ def _add_language_button(bar, window):
 
         popup.bind("<Motion>", on_motion)
         popup.bind("<ButtonPress-1>", on_click)
-        popup.bind("<FocusOut>", lambda _e: close_menu())
+        popup.bind("<Enter>", lambda _e: cancel_close())
+        popup.bind("<Leave>", lambda _e: schedule_close())
 
         popup.update_idletasks()
         # Align the dropdown flag column (x = 12) with the flag on the button
@@ -1334,8 +1366,6 @@ def _add_language_button(bar, window):
         popup.geometry("+{}+{}".format(popup_x, popup_y))
         popup.deiconify()
         popup.lift()
-        popup.grab_set()
-        popup.focus_force()
 
     def refresh_button():
         try:
@@ -1349,27 +1379,24 @@ def _add_language_button(bar, window):
         state["hovered"] = True
         if not state["pressed"]:
             show_hover()
+        show_menu()
 
     def on_leave(_event):
         state["hovered"] = False
         state["pressed"] = False
         show_normal()
+        schedule_close()
 
     def on_press(_event):
         state["pressed"] = True
         show_pressed()
 
     def on_release(_event):
-        if not button.winfo_exists():
-            return
-        was_pressed = state["pressed"]
         state["pressed"] = False
         if state["hovered"]:
             show_hover()
         else:
             show_normal()
-        if was_pressed:
-            show_menu()
 
     register_i18n_refresh(refresh_button)
     button.bind("<Enter>", on_enter)
@@ -1455,6 +1482,8 @@ def _add_menu_button(bar, window, save_var):
         state["hovered"] = False
         show_normal()
 
+    _MENU_CLOSE_HANDLERS["settings"] = close_menu
+
     def schedule_close():
         cancel_close()
         state["close_after"] = button.after(220, close_menu)
@@ -1472,6 +1501,7 @@ def _add_menu_button(bar, window, save_var):
             popup.event_generate("<<RefreshCheck>>")
 
     def show_menu(_event=None):
+        close_other_title_menus("settings")
         if state["popup"] is not None and state["popup"].winfo_exists():
             cancel_close()
             return
