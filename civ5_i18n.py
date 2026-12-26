@@ -93,8 +93,10 @@ class Text(str, Enum):
 
     # ---- Completion dialog ------------------------------------------
     NOTICE_ROOT_HEADER = "notice_root_header"
+    NOTICE_MPDLL = "notice_mpdll"
     BTN_RETRY = "btn_retry"
     BTN_OPEN_OUTPUT = "btn_open_output"
+    BTN_OPEN_MPDLL_SETTING = "btn_open_mpdll_setting"
     BTN_IGNORE = "btn_ignore"
     BTN_OK = "btn_ok"
 
@@ -255,8 +257,10 @@ _TRANSLATIONS = {
         Text.MSG_OPEN_FAILED: "无法打开输出目录：\n{exc}",
 
         Text.NOTICE_ROOT_HEADER: "根目录检查：以下内容可能导致游戏异常：",
+        Text.NOTICE_MPDLL: "本次安装了MPDLL，请检查64位设置",
         Text.BTN_RETRY: "重试",
         Text.BTN_OPEN_OUTPUT: "打开输出目录",
+        Text.BTN_OPEN_MPDLL_SETTING: "打开64位设置目录",
         Text.BTN_IGNORE: "忽略",
         Text.BTN_OK: "确定",
 
@@ -453,8 +457,12 @@ _TRANSLATIONS = {
         Text.NOTICE_ROOT_HEADER: (
             "Root directory check: the following may cause game issues:"
         ),
+        Text.NOTICE_MPDLL: (
+            "MPDLL was installed this time. Please check the 64-bit setting."
+        ),
         Text.BTN_RETRY: "Retry",
         Text.BTN_OPEN_OUTPUT: "Open Output Directory",
+        Text.BTN_OPEN_MPDLL_SETTING: "Open 64-bit Settings Folder",
         Text.BTN_IGNORE: "Ignore",
         Text.BTN_OK: "OK",
 

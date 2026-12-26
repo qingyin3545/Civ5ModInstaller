@@ -164,6 +164,8 @@ from civ5_config import (
     TEXT_SUFFIXES,
     MAX_NESTING_DEPTH,
     ZIP_AES_COMPRESS_TYPE,
+    MPDLL_MOD_ID,
+    MPDLL_REMIND_AFTER_VERSION,
 )
 
 from civ5_mod_builder import Builder
@@ -1639,6 +1641,7 @@ def install_archives(
             # Step 6: Install.
             installed = 0
             installed_versions: list[ModInfo] = []
+            mpdll_dirs: list[Path] = []
 
             for build_index, mod in enumerate(prepared, 1):
 
@@ -1719,6 +1722,14 @@ def install_archives(
                     installed += 1
                     installed_versions.append(mod.info)
 
+                    if mod.info.mod_id.casefold() == MPDLL_MOD_ID.casefold():
+                        mpdll_key = version_sort_key(mod.info.version)
+                        if (
+                            mpdll_key is not None
+                            and mpdll_key > MPDLL_REMIND_AFTER_VERSION
+                        ):
+                            mpdll_dirs.append(target)
+
                     post(
                         "log",
                         t(Text.LOG_INSTALLED, target=target)
@@ -1759,7 +1770,8 @@ def install_archives(
                 failures,
                 version_warnings,
                 root_warnings,
-                output
+                output,
+                mpdll_dirs
             )
 
     except Exception as exc:

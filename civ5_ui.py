@@ -38,6 +38,7 @@ from civ5_config import (
     BACKGROUND_IMAGE,
     APP_ICON,
     ENABLE_BACKGROUND_IMAGE,
+    MPDLL_SETTINGS_SUBDIR,
     COLOR_BG,
     COLOR_PANEL,
     COLOR_FIELD,
@@ -3721,7 +3722,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                         message[2],
                         message[3] if len(message) > 3 else [],
                         message[4] if len(message) > 4 else [],
-                        Path(message[5]) if len(message) > 5 else None
+                        Path(message[5]) if len(message) > 5 else None,
+                        list(message[6]) if len(message) > 6 else []
                     )
 
         except queue.Empty:
@@ -3985,6 +3987,19 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 t(Text.MSG_OPEN_FAILED, exc=exc)
             )
 
+    def resolve_mpdll_folder(self, folders: list[Path]) -> Path | None:
+        """Pick the folder to open for the MPDLL 64-bit setting.
+
+        Prefers the DLL subfolder inside the installed mod folder and
+        falls back to the mod folder itself when that subfolder is
+        missing.
+        """
+        for folder in reversed(folders):
+            sub = folder / MPDLL_SETTINGS_SUBDIR
+            if sub.is_dir():
+                return sub
+        return folders[-1] if folders else None
+
     def show_completion_dialog(
         self,
         title: str,
@@ -3992,7 +4007,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         version_warnings: list[tuple[str, str]] | None = None,
         root_warnings: list[str] | None = None,
         output_dir: Path | None = None,
-        retry_callback: Callable[[], None] | None = None
+        retry_callback: Callable[[], None] | None = None,
+        mpdll_dirs: list[Path] | None = None
     ):
 
         dialog = tk.Toplevel(self)
@@ -4021,6 +4037,9 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         ).pack(fill="x")
 
         notices = list(version_warnings or [])
+
+        if mpdll_dirs:
+            notices.insert(0, ("mpdll", t(Text.NOTICE_MPDLL)))
 
         if root_warnings:
             notices.append((
@@ -4062,6 +4081,11 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             notice_text.tag_configure("dependency", foreground=COLOR_GOLD)
             notice_text.tag_configure("info", foreground=COLOR_MUTED)
             notice_text.tag_configure(
+                "mpdll",
+                foreground=COLOR_GOLD_LIGHT,
+                font=FONT_HEADER
+            )
+            notice_text.tag_configure(
                 "layout_header",
                 foreground=COLOR_GOLD,
                 font=FONT_HEADER
@@ -4071,7 +4095,7 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             for severity, notice in notices:
                 tag = severity if severity in {
                     "low", "high", "duplicate", "dependency", "info",
-                    "layout_header", "layout"
+                    "mpdll", "layout_header", "layout"
                 } else "info"
                 notice_text.insert("end", notice + "\n", tag)
 
@@ -4081,6 +4105,21 @@ class Civ5ModInstaller(TkinterDnD.Tk):
 
         buttons = ttk.Frame(container)
         buttons.pack(fill="x", pady=(16, 0))
+
+        mpdll_folder = (
+            self.resolve_mpdll_folder(mpdll_dirs) if mpdll_dirs else None
+        )
+
+        if mpdll_folder is not None:
+
+            def open_mpdll_folder():
+                self.open_output_directory(mpdll_folder)
+
+            DecoButton(
+                buttons,
+                text=t(Text.BTN_OPEN_MPDLL_SETTING),
+                command=open_mpdll_folder
+            ).pack(side="left")
 
         if retry_callback is not None:
 
@@ -4136,6 +4175,20 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 primary=True
             ).pack(side="right")
 
+            # Final/summary dialogs shown for a concrete output directory
+            # get the same open-folder shortcut as the other dialogs.
+            if output_dir is not None:
+
+                def open_output():
+                    dialog.destroy()
+                    self.open_output_directory(output_dir)
+
+                DecoButton(
+                    buttons,
+                    text=t(Text.BTN_OPEN_OUTPUT),
+                    command=open_output
+                ).pack(side="right", padx=(0, 8))
+
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         center_window(dialog, self)
 
@@ -4152,7 +4205,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
         failures: list[str],
         version_warnings: list[tuple[str, str]] | None = None,
         root_warnings: list[str] | None = None,
-        output_dir: Path | None = None
+        output_dir: Path | None = None,
+        mpdll_dirs: list[Path] | None = None
     ):
 
         self.installing = False
@@ -4182,7 +4236,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 ),
                 version_warnings,
                 root_warnings,
-                output_dir
+                output_dir,
+                mpdll_dirs=mpdll_dirs
             )
 
         else:
@@ -4192,7 +4247,8 @@ class Civ5ModInstaller(TkinterDnD.Tk):
                 summary,
                 version_warnings,
                 root_warnings,
-                output_dir
+                output_dir,
+                mpdll_dirs=mpdll_dirs
             )
 
 

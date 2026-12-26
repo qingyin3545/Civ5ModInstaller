@@ -33,6 +33,14 @@ MAX_NESTING_DEPTH = 8
 # the real compression method lives in the 0x9901 extra field.
 ZIP_AES_COMPRESS_TYPE = 99
 
+# MPDLL (64-bit game core DLL mod): a successful install shows a
+# reminder about the 64-bit setting with a button that opens the
+# installed DLL folder, e.g. MODS\(1) CIV5MPDLL (v 72)-xxxx\DLL.
+# Only versions newer than 70 need the reminder.
+MPDLL_MOD_ID = "a2969a0a-e4da-41cc-9e0b-19b29aa971d8"
+MPDLL_REMIND_AFTER_VERSION = (70,)
+MPDLL_SETTINGS_SUBDIR = "DLL"
+
 # Hardcoded UI switch: set to False to disable the background image.
 ENABLE_BACKGROUND_IMAGE = True
 
