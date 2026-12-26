@@ -4151,7 +4151,6 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             directory = output_dir or Path(self.output_var.get())
 
             def open_output():
-                dialog.destroy()
                 self.open_output_directory(directory)
 
             DecoButton(
@@ -4180,7 +4179,6 @@ class Civ5ModInstaller(TkinterDnD.Tk):
             if output_dir is not None:
 
                 def open_output():
-                    dialog.destroy()
                     self.open_output_directory(output_dir)
 
                 DecoButton(
